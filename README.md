@@ -6,8 +6,18 @@ nothing: no packages, no Node.js, no DOM, no WebAssembly.
 
 It's the CPU alone. There's no machine around it: what addresses mean, what a
 system call does and which programs there are is yours, as a kernel's is. It
-was written for TypeScriptOS, whose programs (glibc, Bash, Python, GCC) it
-runs as they are, but knows nothing of it.
+was written for [TypeScriptOS](https://github.com/nekoflare/typescript-os),
+whose programs (glibc, Bash, Python, GCC) it runs as they are, but knows
+nothing of it.
+
+It isn't on npm so far:
+
+```sh
+git clone https://github.com/nekoflare/x86-64.js
+cd x86-64.js
+npm install
+npm run build # dist/
+```
 
 ## Use
 
@@ -50,7 +60,7 @@ Not all of a program has to be there. Where `translate` says -1, `run` stops
 with a `Fault`, `address` says where, and nothing of the instruction was done:
 fetch what belongs there, let `translate` say where it is, and call `run`
 again. `test/tsos.js` does that with files of a server's (`--from`, see
-`piecemeal.js`).
+TypeScriptOS's `packages/piecemeal.js`).
 
 ## What there is
 

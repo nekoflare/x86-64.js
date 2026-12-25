@@ -4,6 +4,8 @@
 // `node test/tsos.js [--root=DIRECTORY | --from=URL [--keep=DIRECTORY]] PROGRAM
 // [ARGUMENTS]`; STATS=1 says how long it took, TRACE=1 its system calls,
 // MODE=interpreter doesn't compile. `--keep` is where what was fetched stays.
+// The directory that's there without --root, and piecemeal.js, are
+// TypeScriptOS' own repository's, which has this one in packages/x86-64.js.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

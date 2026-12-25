@@ -6,11 +6,10 @@
   "author": "catflare",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/nekoflare/typescript-os.git",
-    "directory": "packages/x86-64.js"
+    "url": "git+https://github.com/nekoflare/x86-64.js.git"
   },
   "bugs": {
-    "url": "https://github.com/nekoflare/typescript-os/issues"
+    "url": "https://github.com/nekoflare/x86-64.js/issues"
   },
   "type": "module",
   "keywords": [
@@ -38,10 +37,12 @@
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p .",
+    "format": "prettier --write .",
     "test": "tsc -p . && node --test \"test/*.test.js\"",
     "prepublishOnly": "npm test"
   },
   "devDependencies": {
+    "prettier": "^3.10.1",
     "typescript": "^7.0.2"
   },
   "engines": {
