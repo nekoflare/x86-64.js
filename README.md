@@ -10,13 +10,8 @@ was written for [TypeScriptOS](https://github.com/nekoflare/typescript-os),
 whose programs (glibc, Bash, Python, GCC) it runs as they are, but knows
 nothing of it.
 
-It isn't on npm so far:
-
 ```sh
-git clone https://github.com/nekoflare/x86-64.js
-cd x86-64.js
-npm install
-npm run build # dist/
+npm install x86-64.js
 ```
 
 ## Use
