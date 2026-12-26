@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - `backend: "webassembly"` compiles what runs often to WebAssembly instead of
   JavaScript.
