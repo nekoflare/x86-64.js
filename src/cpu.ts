@@ -1,7 +1,7 @@
 // The CPU: its registers, and running a program's code, first as it's
 // decoded (interpret.ts), then, what runs often, compiled to JavaScript
 // or WebAssembly (translate.ts).
-import { LONGEST, decode } from "./decode.js";
+import { LONGEST, SELECTORS, decode } from "./decode.js";
 import { Op } from "./insn.js";
 import type { Insn } from "./insn.js";
 import { createInterpreter } from "./interpret.js";
@@ -59,6 +59,11 @@ export type Options = {
    */
   vendor?: string;
   name?: string;
+  /**
+   * What programs read of the segment registers (`mov ax, cs`), those that
+   * aren't said being as Linux has them. They're of no other use here.
+   */
+  selectors?: { [name in "es" | "cs" | "ss" | "ds" | "fs" | "gs"]?: number };
   /** The time stamp counter; by default, microseconds. */
   cycles?: () => number;
   /**
@@ -147,6 +152,10 @@ export function createX86(options: Options) {
 
   const pages: (Page | undefined)[] = new Array(byteLength / PAGE);
   const window = new Uint8Array(2 * LONGEST);
+  const given = options.selectors ?? {};
+  const selectors = (["es", "cs", "ss", "ds", "fs", "gs"] as const).map(
+    (name, n) => (given[name] ?? SELECTORS[n]) & 0xffff,
+  );
 
   /** The instruction at an address of a page's. */
   function fetch(page: Page, lo: number, hi: number): Insn {
@@ -154,17 +163,17 @@ export function createX86(options: Options) {
     const have = page.insns[off];
     const start = page.frame * PAGE + off;
     let i: Insn;
-    if (off + LONGEST <= PAGE) i = decode(M.U8, start);
+    if (off + LONGEST <= PAGE) i = decode(M.U8, start, selectors);
     else {
       const n = PAGE - off;
       window.fill(0);
       window.set(M.U8.subarray(start, start + n));
-      i = decode(window, 0);
+      i = decode(window, 0, selectors);
       if (i.len > n) {
         const at = (lo + n) | 0;
         const second = M.at(at, at === 0 ? hi + 1 : hi, Access.Exec);
         window.set(M.U8.subarray(second, second + LONGEST), n);
-        i = decode(window, 0);
+        i = decode(window, 0, selectors);
         i.second = second >>> 12;
         const next = pageAt(i.second);
         if (have === undefined) next.tails.push({ page, at: off });

@@ -194,6 +194,15 @@ def("mov", (r) => {
     ALL,
   ];
 });
+def("mov from a segment register", (r) => [
+  encode({
+    ...sized(r.pick(SIZES)),
+    op: [0x8c],
+    reg: r.below(6),
+    ...place(r),
+  }),
+  ALL,
+]);
 def("lea", (r) => [
   encode({
     ...sized(r.pick(SIZES)),

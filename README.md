@@ -107,7 +107,8 @@ C compiler those are skipped.
 
 - MMX's own instructions, though CPUID says they're there (glibc wants that).
 - AVX-512, AES, SHA, PCLMULQDQ: CPUID says they aren't there.
-- 32-bit code, segments but for FS's and GS's bases, anything of ring 0.
+- 32-bit code, segments but for FS's and GS's bases, anything of ring 0. What
+  the segment registers are can be read (`mov ax, cs`): `selectors` says it.
 - Rounding of SSE's and AVX's arithmetic any other way than to the nearest
   (conversions to integers round as MXCSR says), and MXCSR's flags but for the
   invalid operation's and the division by zero's.

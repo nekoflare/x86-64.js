@@ -160,9 +160,18 @@ const SHIFTS: { [key: number]: Sse } = {
   0x737: Sse.Pslldq,
 };
 
+/** What ES, CS, SS, DS, FS and GS are, by their numbers: as Linux's programs have them. */
+export const SELECTORS: readonly number[] = [0, 0x33, 0x2b, 0, 0, 0];
+let selectors = SELECTORS;
+
 /** The instruction at `at`; LONGEST bytes are there. */
-export function decode(bytes: Uint8Array, at: number): Insn {
+export function decode(
+  bytes: Uint8Array,
+  at: number,
+  segments = SELECTORS,
+): Insn {
   b = bytes;
+  selectors = segments;
   p = at;
   rex = 0;
   const i: Insn = {
@@ -388,6 +397,18 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
       i.d = c & 2 ? G(size) : E(size);
       i.s = c & 2 ? E(size) : G(size);
       return;
+    case 0x8c: {
+      // From a segment register: those never change, so it's a number.
+      modrm(i);
+      const selector = selectors[reg & 7];
+      if (selector === undefined) return;
+      i.op = Op.Mov;
+      i.size = mod === 3 ? v : 2;
+      i.d = E(i.size);
+      i.s = IMM;
+      i.imm = selector;
+      return;
+    }
     case 0x8d:
       modrm(i);
       if (mod === 3) return;

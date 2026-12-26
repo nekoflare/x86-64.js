@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- `mov` from a segment register, which Windows' exceptions need. What's in
+  those is as on Linux, unless `selectors` says otherwise.
+
 ## 0.2.0
 
 - `backend: "webassembly"` compiles what runs often to WebAssembly instead of
