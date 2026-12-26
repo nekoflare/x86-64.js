@@ -121,8 +121,6 @@ export function createInterpreter(
   /** Where the next instruction is: control flow changes it. */
   let next = 0;
   let nextHi = 0;
-  /** An exception was after the instruction it's of, as a trap is. */
-  let past = false;
 
   // ---------------------------------------------------- operands
 
@@ -1459,7 +1457,6 @@ export function createInterpreter(
     if (i.aux === 3) {
       S[PC] = next;
       S[PC + 1] = nextHi;
-      past = true;
     }
     exception(i.aux);
   };
@@ -2831,7 +2828,9 @@ export function createInterpreter(
   /**
    * Runs code from an instruction of a page's on, until control comes to where
    * there's compiled code, or should be. What's thrown leaves PC at the
-   * instruction it's about.
+   * instruction it's about: that's why it's told of each, as catching it here
+   * would be the end of being optimized in Firefox, whose best compiler has no
+   * use for loops that are often left so (at each system call).
    */
   function walk(
     page: CodePage,
@@ -2844,209 +2843,203 @@ export function createInterpreter(
     let lo = from;
     let jumps = 0;
     nextHi = hi;
-    try {
-      for (;;) {
-        const then = (lo + i.len) | 0;
-        next = then;
-        if (then >>> 0 < lo >>> 0) nextHi = hi + 1;
-        i.ran++;
-        switch (i.quick) {
-          case 1:
-            movRR8(i);
-            break;
-          case 2:
-            movRN8(i);
-            break;
-          case 3:
-            movNR8(i);
-            break;
-          case 4:
-            movRR4(i);
-            break;
-          case 5:
-            movRN4(i);
-            break;
-          case 6:
-            movNR4(i);
-            break;
-          case 7:
-            movRM8(i);
-            break;
-          case 8:
-            movMR8(i);
-            break;
-          case 9:
-            movRM4(i);
-            break;
-          case 10:
-            movMR4(i);
-            break;
-          case 11:
-            movRI(i);
-            break;
-          case 12:
-            lea8(i);
-            break;
-          case 13:
-            lea4(i);
-            break;
-          case 14:
-            pushR(i);
-            break;
-          case 15:
-            popR(i);
-            break;
-          case 16:
-            sumRI8(i);
-            break;
-          case 17:
-            sumRR8(i);
-            break;
-          case 18:
-            sumRI4(i);
-            break;
-          case 19:
-            sumRR4(i);
-            break;
-          case 20:
-            sumRM8(i);
-            break;
-          case 21:
-            cmpRR8(i);
-            break;
-          case 22:
-            cmpRI8(i);
-            break;
-          case 23:
-            cmpRM8(i);
-            break;
-          case 24:
-            cmpRR4(i);
-            break;
-          case 25:
-            cmpRI4(i);
-            break;
-          case 26:
-            cmpMI4(i);
-            break;
-          case 27:
-            cmpMI1(i);
-            break;
-          case 28:
-            cmpRI1(i);
-            break;
-          case 29:
-            testRR8(i);
-            break;
-          case 30:
-            testRR4(i);
-            break;
-          case 31:
-            testRR1(i);
-            break;
-          case 32:
-            bitsRR4(i);
-            break;
-          case 33:
-            bitsRI4(i);
-            break;
-          case 34:
-            bitsRR8(i);
-            break;
-          case 35:
-            bitsRI8(i);
-            break;
-          case 36:
-            movzxM1(i);
-            break;
-          case 37:
-            movzxR1(i);
-            break;
-          case 38:
-            jccE(i);
-            break;
-          case 39:
-            jccNE(i);
-            break;
-          case 40:
-            jcc(i);
-            break;
-          case 41:
-            shiftRI4(i);
-            break;
-          case 42:
-            shiftRI8(i);
-            break;
-          case 43:
-            callTo(i);
-            break;
-          case 44:
-            ret(i);
-            break;
-          case 45:
-            jmp(i);
-            break;
-          default:
-            i.run(i);
-        }
-        if (next === then && page.live && (then ^ lo) >>> 12 === 0) {
-          // (Before it's known: it may go on to a page that can't be read.)
-          lo = then;
-          if (i.then !== null) i = i.then;
-          else {
-            const n: Insn = page.insns[then & 4095] ?? page.fetch(then, hi);
-            // (One on two pages is another each time.)
-            if (n.second < 0) i.then = n;
-            i = n;
-          }
-          continue;
-        }
-        const was = lo;
-        lo = next;
-        if (!page.live || nextHi !== hi || ++jumps > 500) break;
-        let t: Insn | null;
-        if ((next ^ was) >>> 12 !== 0) {
-          const home = i.home as CodePage | null;
-          if (
-            home !== null &&
-            home.live &&
-            i.to === next &&
-            i.era === S[ERA] &&
-            hi === 0
-          ) {
-            page = home;
-            t = i.target;
-          } else {
-            page = pageOf(next, hi);
-            t = page.insns[next & 4095] ?? null;
-            if (t !== null && hi === 0) {
-              i.to = next;
-              i.target = t;
-              i.home = page;
-              i.era = S[ERA];
-            }
-          }
-        } else if (i.to === next) t = i.target;
+    S[PC + 1] = hi;
+    for (;;) {
+      const then = (lo + i.len) | 0;
+      S[PC] = lo;
+      next = then;
+      if (then >>> 0 < lo >>> 0) nextHi = hi + 1;
+      i.ran++;
+      switch (i.quick) {
+        case 1:
+          movRR8(i);
+          break;
+        case 2:
+          movRN8(i);
+          break;
+        case 3:
+          movNR8(i);
+          break;
+        case 4:
+          movRR4(i);
+          break;
+        case 5:
+          movRN4(i);
+          break;
+        case 6:
+          movNR4(i);
+          break;
+        case 7:
+          movRM8(i);
+          break;
+        case 8:
+          movMR8(i);
+          break;
+        case 9:
+          movRM4(i);
+          break;
+        case 10:
+          movMR4(i);
+          break;
+        case 11:
+          movRI(i);
+          break;
+        case 12:
+          lea8(i);
+          break;
+        case 13:
+          lea4(i);
+          break;
+        case 14:
+          pushR(i);
+          break;
+        case 15:
+          popR(i);
+          break;
+        case 16:
+          sumRI8(i);
+          break;
+        case 17:
+          sumRR8(i);
+          break;
+        case 18:
+          sumRI4(i);
+          break;
+        case 19:
+          sumRR4(i);
+          break;
+        case 20:
+          sumRM8(i);
+          break;
+        case 21:
+          cmpRR8(i);
+          break;
+        case 22:
+          cmpRI8(i);
+          break;
+        case 23:
+          cmpRM8(i);
+          break;
+        case 24:
+          cmpRR4(i);
+          break;
+        case 25:
+          cmpRI4(i);
+          break;
+        case 26:
+          cmpMI4(i);
+          break;
+        case 27:
+          cmpMI1(i);
+          break;
+        case 28:
+          cmpRI1(i);
+          break;
+        case 29:
+          testRR8(i);
+          break;
+        case 30:
+          testRR4(i);
+          break;
+        case 31:
+          testRR1(i);
+          break;
+        case 32:
+          bitsRR4(i);
+          break;
+        case 33:
+          bitsRI4(i);
+          break;
+        case 34:
+          bitsRR8(i);
+          break;
+        case 35:
+          bitsRI8(i);
+          break;
+        case 36:
+          movzxM1(i);
+          break;
+        case 37:
+          movzxR1(i);
+          break;
+        case 38:
+          jccE(i);
+          break;
+        case 39:
+          jccNE(i);
+          break;
+        case 40:
+          jcc(i);
+          break;
+        case 41:
+          shiftRI4(i);
+          break;
+        case 42:
+          shiftRI8(i);
+          break;
+        case 43:
+          callTo(i);
+          break;
+        case 44:
+          ret(i);
+          break;
+        case 45:
+          jmp(i);
+          break;
+        default:
+          i.run(i);
+      }
+      if (next === then && page.live && (then ^ lo) >>> 12 === 0) {
+        // (Before it's known: it may go on to a page that can't be read.)
+        lo = then;
+        if (i.then !== null) i = i.then;
         else {
+          S[PC] = then;
+          const n: Insn = page.insns[then & 4095] ?? page.fetch(then, hi);
+          // (One on two pages is another each time.)
+          if (n.second < 0) i.then = n;
+          i = n;
+        }
+        continue;
+      }
+      const was = lo;
+      lo = next;
+      if (!page.live || nextHi !== hi || ++jumps > 500) break;
+      let t: Insn | null;
+      if ((next ^ was) >>> 12 !== 0) {
+        const home = i.home as CodePage | null;
+        if (
+          home !== null &&
+          home.live &&
+          i.to === next &&
+          i.era === S[ERA] &&
+          hi === 0
+        ) {
+          page = home;
+          t = i.target;
+        } else {
+          S[PC] = next;
+          page = pageOf(next, hi);
           t = page.insns[next & 4095] ?? null;
-          if (t !== null) {
+          if (t !== null && hi === 0) {
             i.to = next;
             i.target = t;
+            i.home = page;
+            i.era = S[ERA];
           }
         }
-        // (One that isn't known yet, or is on two pages, is left to who called.)
-        if (t === null || t.region !== null || t.heat >= threshold) break;
-        t.heat++;
-        i = t;
-      }
-    } catch (e) {
-      // (Not at each instruction, as that would be a store more.)
-      if (past) past = false;
+      } else if (i.to === next) t = i.target;
       else {
-        S[PC] = lo;
-        S[PC + 1] = hi;
+        t = page.insns[next & 4095] ?? null;
+        if (t !== null) {
+          i.to = next;
+          i.target = t;
+        }
       }
-      throw e;
+      // (One that isn't known yet, or is on two pages, is left to who called.)
+      if (t === null || t.region !== null || t.heat >= threshold) break;
+      t.heat++;
+      i = t;
     }
     S[PC] = next;
     S[PC + 1] = nextHi;

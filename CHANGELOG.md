@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Faster in Firefox: it never optimized the interpreter's main loop, as that
+  caught what ends it.
+- With `backend: "webassembly"`, code is compiled after it ran 500 times
+  instead of 3000, unless `threshold` says otherwise.
 - `iretq`, with which Windows goes on after an exception.
 - `mov` between `rax` and an address of 64 bits, with which Windows' drivers
   read the time. `translate` is asked for pages in the upper half of memory

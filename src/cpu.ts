@@ -74,7 +74,8 @@ export type Options = {
   cycles?: () => number;
   /**
    * How often code runs before it's compiled (Infinity: it isn't; 0: at
-   * once, and all of it, which is for tests).
+   * once, and all of it, which is for tests). If it isn't said, it's what's
+   * best for the backend.
    */
   threshold?: number;
   /**
@@ -84,12 +85,14 @@ export type Options = {
   strays?: number;
 };
 
+/** How often code runs before it's compiled: WebAssembly is made, and made fast by the engine, in less time. */
+const THRESHOLD = { javascript: 3000, webassembly: 500 };
 /**
  * How much is compiled before more has to run more often for it, up to four
  * times: a program with so much of it (a compiler) has as much again that
- * runs just often enough, and V8 would be busy with that all the time.
+ * runs just often enough, and the engine would be busy with that all the time.
  */
-const MANY = 500;
+const MANY = { javascript: 500, webassembly: 2000 };
 /** About how many instructions run between two looks at the clock. */
 const QUANTUM = 100000;
 
@@ -110,8 +113,10 @@ export function createX86(options: Options) {
   const buffer = "buffer" in memory ? memory.buffer : memory;
   const byteOffset = options.byteOffset ?? 0;
   const byteLength = options.byteLength ?? buffer.byteLength - byteOffset;
-  const threshold = options.threshold ?? 3000;
-  const web = options.backend === "webassembly" ? wasm() : null;
+  const backend = options.backend ?? "javascript";
+  const threshold = options.threshold ?? THRESHOLD[backend];
+  const many = MANY[backend];
+  const web = backend === "webassembly" ? wasm() : null;
   if (web === undefined) throw new Error("there's no WebAssembly here");
   if (web !== null && !("buffer" in memory))
     throw new TypeError("WebAssembly needs a WebAssembly.Memory");
@@ -288,60 +293,64 @@ export function createX86(options: Options) {
     S[STEP] = 0;
     S[FUEL] = QUANTUM;
     try {
-      for (;;) {
-        if (S[FUEL] < 0) {
-          if (done()) return Exit.Interrupted;
-          S[FUEL] = QUANTUM;
-        }
-        const lo = S[PC];
-        const hi = S[PC + 1];
-        const page = pageOf(lo, hi);
-        const i = page.insns[lo & 4095] ?? fetch(page, lo, hi);
-        const place = i.second < 0 ? i : splitAt(page, lo & 4095, i);
-        const region = place.region as Region | null;
-        if (region !== null && S[STEP] === 0) {
-          if (!region.dead && translator.fits(region, lo & -PAGE)) {
-            translator.enter(region, lo);
-            if (S[EXIT] !== 0) return S[EXIT];
-            continue;
-          }
-          place.region = null;
-          // (It was let go because it's worth compiling better: at once.)
-          if (region.left <= 0) {
-            place.level = region.level + 1;
-            place.heat = threshold;
-          }
-          continue;
-        }
-        S[STEP] = 0;
-        if (region === null && hi === 0 && ++place.heat > threshold) {
-          if (compiled > MANY && !place.late && !vectors(i)) {
-            place.late = true;
-            place.heat = Math.floor(
-              (1 - Math.min(4, compiled / MANY)) * threshold,
-            );
-            continue;
-          }
-          place.heat = 0;
-          const made = translator.compile(lo, place.level);
-          if (made !== null) {
-            place.region = made;
-            for (const pc of made.cuts) {
-              const then = fetchAt(pc, 0);
-              if (then === null || then.region !== null) continue;
-              then.heat = threshold;
-              then.late = true;
-            }
-            compiled++;
-            continue;
-          }
-        }
-        S[FUEL] -= 8;
-        I.walk(page, i, lo, hi, pageOf);
-      }
+      return go(done);
     } catch (e) {
       if (e !== FAULT) throw e;
       return S[EXIT];
+    }
+  }
+  /** (What catches is a function of its own: see `walk`.) */
+  function go(done: () => boolean): Exit {
+    for (;;) {
+      if (S[FUEL] < 0) {
+        if (done()) return Exit.Interrupted;
+        S[FUEL] = QUANTUM;
+      }
+      const lo = S[PC];
+      const hi = S[PC + 1];
+      const page = pageOf(lo, hi);
+      const i = page.insns[lo & 4095] ?? fetch(page, lo, hi);
+      const place = i.second < 0 ? i : splitAt(page, lo & 4095, i);
+      const region = place.region as Region | null;
+      if (region !== null && S[STEP] === 0) {
+        if (!region.dead && translator.fits(region, lo & -PAGE)) {
+          translator.enter(region, lo);
+          if (S[EXIT] !== 0) return S[EXIT];
+          continue;
+        }
+        place.region = null;
+        // (It was let go because it's worth compiling better: at once.)
+        if (region.left <= 0) {
+          place.level = region.level + 1;
+          place.heat = threshold;
+        }
+        continue;
+      }
+      S[STEP] = 0;
+      if (region === null && hi === 0 && ++place.heat > threshold) {
+        if (compiled > many && !place.late && !vectors(i)) {
+          place.late = true;
+          place.heat = Math.floor(
+            (1 - Math.min(4, compiled / many)) * threshold,
+          );
+          continue;
+        }
+        place.heat = 0;
+        const made = translator.compile(lo, place.level);
+        if (made !== null) {
+          place.region = made;
+          for (const pc of made.cuts) {
+            const then = fetchAt(pc, 0);
+            if (then === null || then.region !== null) continue;
+            then.heat = threshold;
+            then.late = true;
+          }
+          compiled++;
+          continue;
+        }
+      }
+      S[FUEL] -= 8;
+      I.walk(page, i, lo, hi, pageOf);
     }
   }
 
