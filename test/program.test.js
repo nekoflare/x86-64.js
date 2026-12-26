@@ -16,6 +16,8 @@ for (const level of ["x86-64", "x86-64-v3"])
   for (const [name, options] of [
     ["compiled early", { threshold: 20 }],
     ["compiled", { threshold: 1000 }],
+    ["to WebAssembly early", { threshold: 20, backend: "webassembly" }],
+    ["to WebAssembly", { threshold: 1000, backend: "webassembly" }],
     ["interpreted", { threshold: Infinity }],
   ])
     test(`${level}, ${name}`, (t) => {

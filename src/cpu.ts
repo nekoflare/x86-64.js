@@ -1,12 +1,14 @@
 // The CPU: its registers, and running a program's code, first as it's
 // decoded (interpret.ts), then, what runs often, compiled to JavaScript
-// (translate.ts).
+// or WebAssembly (translate.ts).
 import { LONGEST, decode } from "./decode.js";
 import { Op } from "./insn.js";
 import type { Insn } from "./insn.js";
 import { createInterpreter } from "./interpret.js";
 import type { CodePage } from "./interpret.js";
-import { Access, FAULT, PAGE, createMemory } from "./memory.js";
+import { Own } from "./generate.js";
+import { createMachine } from "./machine.js";
+import { Access, FAULT, LOW_PAGES, PAGE, createMemory } from "./memory.js";
 import type { Translate } from "./memory.js";
 import { createSse } from "./sse.js";
 import {
@@ -25,11 +27,22 @@ import {
 } from "./state.js";
 import { createTranslator } from "./translate.js";
 import type { Region } from "./translate.js";
+import { wasm } from "./wasm.js";
+import type { WasmMemory } from "./wasm.js";
 import { createX87 } from "./x87.js";
 
 export type Options = {
-  /** Where programs' memory is: 4 KiB pages of this buffer (its part: 2 GiB at the most). */
-  memory: ArrayBufferLike;
+  /**
+   * Where programs' memory is: 4 KiB pages of this buffer (its part: 2 GiB at
+   * the most), or of a `WebAssembly.Memory`'s, which mustn't grow then.
+   */
+  memory: ArrayBufferLike | WasmMemory;
+  /**
+   * What code that runs often is compiled to: JavaScript, if it isn't said.
+   * WebAssembly is faster where there's an engine with multiple memories and
+   * SIMD; `memory` has to be a `WebAssembly.Memory` for it.
+   */
+  backend?: "javascript" | "webassembly";
   byteOffset?: number;
   byteLength?: number;
   /**
@@ -82,19 +95,33 @@ type Page = CodePage & {
 export type X86 = ReturnType<typeof createX86>;
 
 export function createX86(options: Options) {
+  const { memory } = options;
+  const buffer = "buffer" in memory ? memory.buffer : memory;
   const byteOffset = options.byteOffset ?? 0;
-  const byteLength =
-    options.byteLength ?? options.memory.byteLength - byteOffset;
+  const byteLength = options.byteLength ?? buffer.byteLength - byteOffset;
   const threshold = options.threshold ?? 3000;
-  const S = new Int32Array(WORDS);
+  const web = options.backend === "webassembly" ? wasm() : null;
+  if (web === undefined) throw new Error("there's no WebAssembly here");
+  if (web !== null && !("buffer" in memory))
+    throw new TypeError("WebAssembly needs a WebAssembly.Memory");
+  // (What compiled code reaches of the CPU's own is in a memory of its own.)
+  const own =
+    web === null
+      ? null
+      : new web.Memory({ initial: Own.Size >> 16, maximum: Own.Size >> 16 });
+  const words = (at: number, n: number): Int32Array | undefined =>
+    own === null ? undefined : new Int32Array(own.buffer, at, n);
+  const S = words(0, WORDS) ?? new Int32Array(WORDS);
   let compiled = 0;
   const M = createMemory(
-    options.memory,
+    buffer,
     byteOffset,
     byteLength,
     options.translate,
     S,
     (frame) => drop(frame),
+    words(Own.Read, LOW_PAGES),
+    words(Own.Write, LOW_PAGES),
   );
   const sse = createSse(S);
   const x87 = createX87(M);
@@ -201,6 +228,9 @@ export function createX86(options: Options) {
     fetchAt,
     frameAt,
     threshold > 0,
+    own === null
+      ? null
+      : createMachine(memory as WasmMemory, byteOffset, own, S, M, sse, I),
   );
   /** The frame of a page that can be run; -1 if it can't. */
   function frameAt(lo: number): number {

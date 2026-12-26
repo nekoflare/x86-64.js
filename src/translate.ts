@@ -17,6 +17,9 @@
 //
 // Its addresses are relative to the page it's on, so that it does for
 // whatever address (and process) the page is mapped at.
+import { ends, goesOut, onlyOne, reads, stops, writes } from "./blocks.js";
+import type { Block } from "./blocks.js";
+import { generate as generateWasm } from "./generate.js";
 import { holds, pack } from "./flags.js";
 import {
   Alu,
@@ -38,6 +41,8 @@ import {
 import type { Insn } from "./insn.js";
 import type { Interpreter } from "./interpret.js";
 import { LONGEST } from "./decode.js";
+import { Why } from "./machine.js";
+import type { Machine } from "./machine.js";
 import { Access, EDGE, FAULT, PAGE } from "./memory.js";
 import type { Memory } from "./memory.js";
 import { toSingle, upperImmediate } from "./sse.js";
@@ -72,6 +77,9 @@ import {
 export type Region = {
   /** Runs it, the page it begins on being at `base`: whether that's all for now. (`end` is 0: see `practise`.) */
   run(base: number, end: number): boolean;
+  /** WebAssembly's have a number instead, and what there's to do where it's left to the interpreter; or else -1. */
+  number: number;
+  readonly settle: ((place: number) => void) | null;
   /** The frames it's of: how many pages from the first, and which. */
   readonly parts: { delta: number; frame: number }[];
   /** One of them was written, or there's a better one to be made. */
@@ -185,184 +193,11 @@ type Flags =
   /** Of two floats that were compared. */
   | { at: "floats"; a: string; b: string };
 
-type Block = {
-  start: number;
-  insns: { i: Insn; pc: number }[];
-  /** Where it goes: `null` pc for somewhere that's found out as it runs. */
-  next: number[];
-  preds: Block[];
-  order: number;
-  dominator: Block | null;
-  children: Block[];
-  loop: boolean;
-  /** Its number, if it's gone to from anywhere: control comes in by more than one way. */
-  root: number;
-  /** Flags somebody reads after each instruction, and before the first. */
-  live: number[];
-  liveIn: number;
-  kinds: number[] | null;
-  dirty: number;
-  /**
-   * Registers whose variables it reads as they are where it begins (the lower
-   * halves below, the upper from bit 16 on), those it sets, and those that
-   * are read there or later.
-   */
-  asks: number;
-  sets: number;
-  needs: number;
-};
-
 const signed = (v: number): string => (v < 0 ? `(${v})` : String(v));
 
-/** The flags an instruction reads; those it always writes. */
-function reads(i: Insn): number {
-  switch (i.op) {
-    case Op.Alu:
-      return i.aux === Alu.Adc || i.aux === Alu.Sbb ? CF : 0;
-    case Op.Jcc:
-    case Op.Setcc:
-    case Op.Cmov:
-      return conditionReads(i.aux);
-    case Op.Shift:
-      // (A count of 0 leaves them.)
-      return i.s !== IMM || i.imm === 0
-        ? STATUS
-        : i.aux === Shift.Rcl || i.aux === Shift.Rcr
-          ? CF
-          : 0;
-    case Op.Shld:
-    case Op.Shrd:
-      return i.aux || i.imm === 0 ? STATUS : 0;
-    case Op.Loop:
-      return i.aux < 2 ? ZF : 0;
-    case Op.Pushf:
-    case Op.Lahf:
-    case Op.Cmps:
-    case Op.Scas:
-    case Op.X87:
-      return STATUS;
-    case Op.Flag:
-      return i.aux === 0xf5 ? CF : 0;
-  }
-  return 0;
-}
-function conditionReads(cc: number): number {
-  switch (cc >> 1) {
-    case Cc.O >> 1:
-      return OF;
-    case Cc.B >> 1:
-      return CF;
-    case Cc.E >> 1:
-      return ZF;
-    case Cc.BE >> 1:
-      return CF | ZF;
-    case Cc.S >> 1:
-      return SF;
-    case Cc.P >> 1:
-      return PF;
-    case Cc.L >> 1:
-      return SF | OF;
-  }
-  return SF | OF | ZF;
-}
-function writes(i: Insn): number {
-  switch (i.op) {
-    case Op.Alu:
-    case Op.Test:
-    case Op.Neg:
-    case Op.Xadd:
-    case Op.Cmpxchg:
-    case Op.Mul:
-    case Op.Imul1:
-    case Op.Imul2:
-    case Op.Imul3:
-    case Op.XComi:
-    case Op.Popf:
-    case Op.XTest:
-    case Op.XStrings:
-    case Op.Popcnt:
-    case Op.Tzcnt:
-    case Op.Lzcnt:
-    case Op.Andn:
-    case Op.Bls:
-    case Op.Bextr:
-    case Op.Bzhi:
-      return STATUS;
-    case Op.Inc:
-    case Op.Dec:
-      return STATUS & ~CF;
-    case Op.Shift:
-      if (i.s !== IMM || i.imm === 0) return 0;
-      return i.aux < Shift.Shl ? CF | OF : STATUS;
-    case Op.Shld:
-    case Op.Shrd:
-      return i.aux || i.imm === 0 ? 0 : STATUS;
-    case Op.Bt:
-      return CF;
-    case Op.Bsf:
-    case Op.Bsr:
-    case Op.Cmpxchg8b:
-      return ZF;
-    case Op.Sahf:
-      return STATUS & ~OF;
-    case Op.Flag:
-      return i.aux < 0xfc ? CF : 0;
-  }
-  return 0;
-}
-/** Whether it goes somewhere else than to the next one, or never comes to that. */
-function ends(i: Insn): boolean {
-  switch (i.op) {
-    case Op.Invalid:
-    case Op.Call:
-    case Op.CallInd:
-    case Op.Ret:
-    case Op.Jmp:
-    case Op.JmpInd:
-    case Op.Jcc:
-    case Op.Loop:
-    case Op.Syscall:
-    case Op.Sysenter:
-    case Op.Trap:
-      return true;
-  }
-  return false;
-}
-
-/** Whether there's no other way for it, if it's left to the interpreter often, than to call that: it reads the memory it writes, say. */
-function onlyOne(i: Insn): boolean {
-  switch (i.op) {
-    case Op.Div:
-    case Op.Idiv:
-    case Op.XToInt:
-      return true;
-    case Op.Alu:
-      return i.d === MEM && i.aux !== Alu.Cmp;
-    case Op.Inc:
-    case Op.Dec:
-    case Op.Not:
-    case Op.Neg:
-    case Op.Shift:
-    case Op.Xadd:
-    case Op.Cmpxchg:
-    case Op.Xchg:
-      return i.d === MEM;
-  }
-  return false;
-}
-/** Whether it's never compiled code's: a call of the system's, an exception. */
-const stops = (i: Insn): boolean =>
-  i.op === Op.Syscall ||
-  i.op === Op.Sysenter ||
-  i.op === Op.Trap ||
-  i.op === Op.Invalid;
 /** What's so for a region the first time it's made, and what from then on. */
 const byLevel = ([first, later]: number[], level: number): number =>
   level === 0 ? first : later;
-/** Whether where it goes is only known when it does. */
-const goesOut = (i: Insn): boolean =>
-  i.op === Op.Ret || i.op === Op.JmpInd || i.op === Op.CallInd;
-
 export type Translator = ReturnType<typeof createTranslator>;
 
 export function createTranslator(
@@ -376,6 +211,8 @@ export function createTranslator(
   frameOf: (lo: number) => number,
   /** Whether what never ran is left out. */
   selective: boolean,
+  /** What it's compiled to WebAssembly for; null: it's compiled to JavaScript. */
+  machine: Machine | null,
 ) {
   // ---------------------------------------------------- what compiled code calls
 
@@ -436,10 +273,23 @@ export function createTranslator(
   /** How often what's known of where pages are was forgotten. */
   let era = 0;
   let empty = true;
+  /** WebAssembly's, by their numbers. */
+  const numbered: (Region | undefined)[] = [];
   function forgetEntries(): void {
     era = (era + 1) | 0;
-    if (!empty) tags.fill(0);
+    if (!empty) {
+      tags.fill(0);
+      machine?.forgetEntries();
+    }
     empty = true;
+  }
+  /** It's not to be entered any more. */
+  function end(region: Region): void {
+    if (region.dead) return;
+    region.dead = true;
+    if (machine === null) return;
+    machine.remove(region.number);
+    numbered[region.number] = undefined;
   }
 
   /** Whether its pages are where they were relative to each other. */
@@ -457,6 +307,7 @@ export function createTranslator(
    * it, until there's something else to do.
    */
   function enter(region: Region, lo: number): void {
+    if (machine !== null) return drive(machine, region, lo);
     const at = place(lo);
     tags[at] = lo;
     recent[at] = region;
@@ -465,7 +316,7 @@ export function createTranslator(
     let n = S[FUEL] >> 4;
     for (;;) {
       if (--region.left <= 0 && !stays(region, lo)) {
-        region.dead = true;
+        end(region);
         tags[place(lo)] = 0;
         break;
       }
@@ -478,6 +329,26 @@ export function createTranslator(
       region = next;
     }
     S[FUEL] = Math.min(S[FUEL], n << 4);
+  }
+  /** The same, of WebAssembly's: going from one to the next is its own. */
+  function drive(on: Machine, first: Region, from: number): void {
+    on.enters(from, first.number);
+    empty = false;
+    const why = on.drive(from);
+    if (why === Why.Nothing || why === Why.Left) return;
+    const n = on.last();
+    const region = numbered[n];
+    // (What it wrote may have been itself.)
+    if (region === undefined) {
+      if (why > 0) S[STEP] = 1;
+      return;
+    }
+    if (why > 0) return region.settle!(why - 1);
+    const lo = S[PC];
+    region.left = on.left(n);
+    if (stays(region, lo)) return on.setLeft(n, region.left);
+    end(region);
+    on.enters(lo, -1);
   }
   /**
    * Compiled code left an instruction to the interpreter. That's for what's
@@ -525,7 +396,7 @@ export function createTranslator(
     const there = regions.get(frame);
     if (there === undefined) return;
     regions.delete(frame);
-    for (const r of there) r.dead = true;
+    for (const r of there) end(r);
     forgetEntries();
   }
 
@@ -591,7 +462,10 @@ export function createTranslator(
           if (todo[n].runs > todo[top].runs) top = n;
       const [{ pc: start, runs }] = todo.splice(top, 1);
       let pc = start;
-      const enough = Math.max(most, selective ? STRAIGHT : 0);
+      const enough = Math.max(
+        most,
+        machine !== null ? REGION[1] : selective ? STRAIGHT : 0,
+      );
       while (!all.has(pc) && all.size < enough) {
         if (!near(pc)) break;
         const i = fetch(pc, 0);
@@ -794,7 +668,8 @@ export function createTranslator(
 
   function compile(entry: number, at: number): Region | null {
     const level = Math.min(at, ENTERED.length - 1);
-    let source!: ReturnType<typeof generate>;
+    let source: ReturnType<typeof generate> | null = null;
+    let roots!: Block[];
     let order!: Block[];
     let what = "";
     let most = selective ? byLevel(REGION, level) : REGION[1];
@@ -805,8 +680,9 @@ export function createTranslator(
       blocks = found;
       what = described(blocks);
       const all = arrange(blocks, blocks.get(entry)!);
-      order = all.order;
+      ({ order, roots } = all);
       liveness(order, blocks);
+      if (machine !== null) break;
       source = generate(entry, all.roots, order, blocks);
       const { length } = source.text;
       if (length <= LONG || most <= 20) break;
@@ -820,21 +696,22 @@ export function createTranslator(
           const delta = ((at & -PAGE) - base) >> 12;
           if (!parts.has(delta)) parts.set(delta, frameOf(at));
         }
-    let run: (base: number, end: number) => boolean;
-    try {
-      // (Constants of a scope that's this region's alone, V8 compiles as what
-      // they are: an array's address and length needn't be looked up.)
-      run = new Function("$", "V", "Z", "T", bind(source.text) + source.text)(
-        helpers,
-        source.perform,
-        source.settle,
-        source.elsewhere,
-      ) as (base: number, end: number) => boolean;
-    } catch (e) {
-      throw new Error(
-        `x86-64.js: what was made of ${(entry >>> 0).toString(16)} doesn't compile: ${String(e)}\n${source.text}`,
-      );
-    }
+    let run: Region["run"] = () => true;
+    if (source !== null)
+      try {
+        // (Constants of a scope that's this region's alone, V8 compiles as what
+        // they are: an array's address and length needn't be looked up.)
+        run = new Function("$", "V", "Z", "T", bind(source.text) + source.text)(
+          helpers,
+          source.perform,
+          source.settle,
+          source.elsewhere,
+        ) as (base: number, end: number) => boolean;
+      } catch (e) {
+        throw new Error(
+          `x86-64.js: what was made of ${(entry >>> 0).toString(16)} doesn't compile: ${String(e)}\n${source.text}`,
+        );
+      }
     const cuts: number[] = [];
     let all = 0;
     let vectors = 0;
@@ -845,9 +722,31 @@ export function createTranslator(
       const then = (pc + i.len) | 0;
       if (!ends(i) && next[0] === then && !blocks.has(then)) cuts.push(then);
     }
-    const urge = selective && 2 * vectors > all;
+    const urge = machine === null && selective && 2 * vectors > all;
+    const remade = (): void => {
+      // (Longer each time.)
+      if (region.stale) return;
+      region.stale = true;
+      if (machine !== null) region.left = machine.left(region.number);
+      region.left = Math.min(region.left, LEARNING << (2 * level));
+      machine?.setLeft(region.number, region.left);
+    };
+    const web =
+      machine === null
+        ? null
+        : assembled(
+            machine,
+            entry,
+            roots,
+            order,
+            blocks,
+            ENTERED[level],
+            remade,
+          );
     const region: Region = {
       run,
+      number: web?.number ?? -1,
+      settle: web?.settle ?? null,
       parts: [...parts].map(([delta, frame]) => ({ delta, frame })),
       dead: false,
       fitted: -1,
@@ -855,25 +754,73 @@ export function createTranslator(
       stale: false,
       left: urge ? URGED[0] : ENTERED[level],
       urged: urge ? 0 : URGED.length,
-      ends: source.ends,
+      ends: source?.ends ?? 0,
       cuts,
       level,
       what,
       most,
     };
-    practise(run, source.ends, 4);
-    source.remade(() => {
-      // (Longer each time.)
-      if (region.stale) return;
-      region.stale = true;
-      region.left = Math.min(region.left, LEARNING << (2 * level));
-    });
+    if (source !== null) {
+      practise(run, source.ends, 4);
+      source.remade(remade);
+    }
+    if (web !== null) numbered[web.number] = region;
     for (const { frame } of region.parts) {
       let there = regions.get(frame);
       if (there === undefined) regions.set(frame, (there = new Set()));
       there.add(region);
     }
     return region;
+  }
+
+  /** Compiles what was found to WebAssembly: its number, and what there's to do where it's left to the interpreter. */
+  function assembled(
+    on: Machine,
+    entry: number,
+    roots: Block[],
+    order: Block[],
+    blocks: Map<number, Block>,
+    left: number,
+    again: () => void,
+  ): { number: number; settle: (place: number) => void } {
+    if (on.full()) {
+      for (const r of numbered) if (r !== undefined) end(r);
+      forgetEntries();
+    }
+    const made = generateWasm(
+      entry,
+      roots,
+      order,
+      blocks,
+      wanted,
+      on.guest,
+      on.fused,
+    );
+    const { performed, jumps, places } = made;
+    const number = on.add(
+      made,
+      {
+        perform: (n, from) => {
+          const { i, at } = performed[n];
+          const lo = (from + at) | 0;
+          const were = on.removed();
+          if (!I.one(i, lo)) return 1;
+          if (on.removed() === were) return 0;
+          // (What wrote over code may have been part of that.)
+          S[PC] = lo + i.len;
+          return 1;
+        },
+        went: (n, to) => went(jumps[n].i, (to - jumps[n].at) | 0),
+      },
+      left,
+    );
+    return {
+      number,
+      settle: (n) => {
+        S[STEP] = 1;
+        strayed(places[n].i, places[n].knew ? null : again);
+      },
+    };
   }
 
   /**

@@ -3,13 +3,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createX86, Exit, PAGE } from "../dist/index.js";
+import { room } from "./native.js";
 
 const CODE = 0x400;
 const DATA = 0x500;
 /** Runs code that begins so far before a page's end; every page comes when it's asked for. */
-function run(code, before, threshold) {
-  const memory = new ArrayBuffer(16 * PAGE);
-  const u8 = new Uint8Array(memory);
+function run(code, before, { threshold, backend }) {
+  const memory = room(16 * PAGE, backend);
+  const u8 = new Uint8Array(memory.buffer ?? memory);
   const where = new Map([
     [CODE, 1 * PAGE],
     [CODE + 1, 2 * PAGE],
@@ -20,6 +21,7 @@ function run(code, before, threshold) {
   const cpu = createX86({
     memory,
     threshold,
+    backend,
     translate: (page) => (here.has(page) ? where.get(page) : -1),
   });
   u8.set(code, 2 * PAGE - before);
@@ -40,16 +42,17 @@ function run(code, before, threshold) {
   }
 }
 
-for (const [how, threshold] of [
-  ["interpreted", Infinity],
-  ["compiled", 0],
+for (const [how, options] of [
+  ["interpreted", { threshold: Infinity }],
+  ["compiled", { threshold: 0 }],
+  ["to WebAssembly", { threshold: 0, backend: "webassembly" }],
 ]) {
   test(`an instruction on two pages, ${how}`, () => {
     // inc rax, three times; syscall
     const inc = [0x48, 0xff, 0xc0];
     const code = [...inc, ...inc, ...inc, 0x0f, 0x05];
     for (let before = 1; before <= code.length; before++) {
-      const { why, cpu, asked } = run(code, before, threshold);
+      const { why, cpu, asked } = run(code, before, options);
       assert.equal(why, Exit.Call);
       assert.equal(cpu.registers[0], 3, `${before} bytes before the end`);
       assert.deepEqual(asked, before < code.length ? [CODE, CODE + 1] : [CODE]);
@@ -60,7 +63,7 @@ for (const [how, threshold] of [
     const at = (DATA + 1) * PAGE - 4;
     const imm = [0, 8, 16, 24].map((n) => (at >>> n) & 255);
     const code = [0xbe, ...imm, 0x48, 0x03, 0x06, 0x48, 0x89, 0x06, 0x0f, 0x05];
-    const { why, cpu, asked } = run(code, 64, threshold);
+    const { why, cpu, asked } = run(code, 64, options);
     const bytes = Array.from({ length: 8 }, (_, n) => (PAGE - 4 + n) % 251);
     const word = (b) => b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24);
     assert.equal(why, Exit.Call);
@@ -77,7 +80,7 @@ for (const [how, threshold] of [
       ...[0xb9, ...imm(1000)],
       ...[0xf3, 0xa4, 0x0f, 0x05],
     ];
-    const { why, cpu, u8 } = run(code, 64, threshold);
+    const { why, cpu, u8 } = run(code, 64, options);
     assert.equal(why, Exit.Call);
     assert.equal(cpu.registers[2], 0);
     for (let n = 0; n < 1000; n++) {

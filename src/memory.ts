@@ -9,7 +9,7 @@ export const PAGE = 4096;
  * adds what's less than this to an address without asking whether it wraps.
  */
 export const EDGE = 0x10000;
-const LOW_PAGES = 1 << 20;
+export const LOW_PAGES = 1 << 20;
 
 export enum Access {
   Read = 1,
@@ -32,6 +32,9 @@ export function createMemory(
   translate: Translate,
   S: Int32Array,
   onWrite: (frame: number) => void,
+  /** Where the maps for reading and writing are to be, if that matters: a word for each page. */
+  RM: Int32Array = new Int32Array(LOW_PAGES),
+  WM: Int32Array = new Int32Array(LOW_PAGES),
 ) {
   if (byteOffset % 8 !== 0 || byteLength % PAGE !== 0 || byteLength > 2 ** 31)
     throw new RangeError("memory has to be whole pages, 2 GiB at the most");
@@ -42,8 +45,8 @@ export function createMemory(
   const DV = new DataView(buffer, byteOffset, byteLength);
 
   // Where pages are, or -1; and which of them aren't -1.
-  const RM = new Int32Array(LOW_PAGES).fill(-1);
-  const WM = new Int32Array(LOW_PAGES).fill(-1);
+  RM.fill(-1);
+  WM.fill(-1);
   const XM = new Int32Array(LOW_PAGES).fill(-1);
   let known: number[] = [];
 
@@ -53,6 +56,14 @@ export function createMemory(
   function watch(frame: number): void {
     code[frame] = 1;
     for (const p of known) if (WM[p] >>> 12 === frame) WM[p] = -1;
+  }
+  /** Whether what's written there would be heard of: whoever may be what's written over does that otherwise. */
+  function watched(lo: number, size: number): boolean {
+    for (const at of [lo, (lo + size - 1) | 0]) {
+      const found = translate(at >>> 12, Access.Write);
+      if (found >= 0 && code[found >>> 12] !== 0) return true;
+    }
+    return false;
   }
   function written(frame: number): void {
     code[frame] = 0;
@@ -283,5 +294,6 @@ export function createMemory(
     forget,
     forgetAll,
     watch,
+    watched,
   };
 }

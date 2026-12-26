@@ -2,14 +2,15 @@
 // tests' programs make. `node test/linux.js PROGRAM [ARGUMENTS]`.
 import fs from "node:fs";
 import { Exit, createX86 } from "../dist/index.js";
+import { room } from "./native.js";
 
 const PAGE = 4096;
 const STACK = 0x7ff00000;
 const MMAP = 0x40000000;
 
 export function run(path, args = [], { size = 512 << 20, ...options } = {}) {
-  const memory = new ArrayBuffer(size);
-  const u8 = new Uint8Array(memory);
+  const memory = room(size, options.backend);
+  const u8 = new Uint8Array(memory.buffer ?? memory);
   /** Pages by number: where they are, and what may be done with them (1, 2, 4: read, write, run). */
   const pages = new Map();
   let used = PAGE;

@@ -220,7 +220,11 @@ if (process.env.NODE_TEST_CONTEXT === undefined) {
   const options =
     process.env.MODE === "interpreter"
       ? {}
-      : { threshold: 0, strays: process.env.MODE === "strays" ? 100 : 0 };
+      : {
+          threshold: 0,
+          strays: /strays/.test(process.env.MODE) ? 100 : 0,
+          backend: /wasm/.test(process.env.MODE) ? "webassembly" : "javascript",
+        };
   const wrong = run(n, seed, options);
   wrong.sort((a, b) => a.code.length - b.code.length);
   const few = wrong
@@ -233,6 +237,11 @@ if (process.env.NODE_TEST_CONTEXT === undefined) {
   for (const [name, options] of [
     ["compiled", { threshold: 0 }],
     ["compiled, as what strays", { threshold: 0, strays: 100 }],
+    ["to WebAssembly", { threshold: 0, backend: "webassembly" }],
+    [
+      "to WebAssembly, as what strays",
+      { threshold: 0, strays: 100, backend: "webassembly" },
+    ],
     ["interpreted", {}],
   ])
     test(`sequences, ${name}`, (t) => {

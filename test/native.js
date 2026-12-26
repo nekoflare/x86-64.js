@@ -37,10 +37,16 @@ export function native(cases) {
 
 const SIGNALS = { 0: 8, 6: 4, 13: 11, 3: 5 };
 
+/** Memory for programs, as what code is compiled to wants it. */
+export const room = (size, backend) =>
+  backend === "webassembly"
+    ? new WebAssembly.Memory({ initial: Math.ceil(size / 65536) })
+    : new ArrayBuffer(size);
+
 /** What they become here. */
 export function here(cases, options = {}) {
-  const memory = new ArrayBuffer(8 * PAGE);
-  const u8 = new Uint8Array(memory);
+  const memory = room(8 * PAGE, options.backend);
+  const u8 = new Uint8Array(memory.buffer ?? memory);
   const cpu = createX86({
     memory,
     translate: (page, access) => {

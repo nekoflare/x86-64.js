@@ -1,8 +1,9 @@
 # x86-64.js
 
 An x86-64 CPU, in TypeScript, for running programs' user mode code: an
-interpreter, and a compiler of what runs often to JavaScript. It depends on
-nothing: no packages, no Node.js, no DOM, no WebAssembly.
+interpreter, and a compiler of what runs often to JavaScript, or, if you say
+so, to WebAssembly. It depends on nothing: no packages, no Node.js, no DOM,
+and WebAssembly only if you ask for it.
 
 It's the CPU alone. There's no machine around it: what addresses mean, what a
 system call does and which programs there are is yours, as a kernel's is. It
@@ -49,6 +50,19 @@ if (why === Exit.Call) {
   `wrote(offset)` that somebody else than the CPU wrote to a page of the
   memory that may be run.
 
+### WebAssembly
+
+```ts
+const memory = new WebAssembly.Memory({ initial: 4 });
+const cpu = createX86({ memory, backend: "webassembly", translate });
+```
+
+What runs often is compiled to WebAssembly then, which has integers of 64 bits
+and vectors. `memory` has to be a `WebAssembly.Memory` (JavaScript takes one,
+too), which mustn't grow while it's used; everything else is as it was. The
+engine needs SIMD and multiple memories, or `createX86` throws; FMA is fast
+where its relaxed SIMD rounds once, as V8's does on a CPU that has FMA.
+
 ### Pages that come later
 
 Not all of a program has to be there. Where `translate` says -1, `run` stops
@@ -56,6 +70,26 @@ with a `Fault`, `address` says where, and nothing of the instruction was done:
 fetch what belongs there, let `translate` say where it is, and call `run`
 again. `test/tsos.js` does that with files of a server's (`--from`, see
 TypeScriptOS's `packages/piecemeal.js`).
+
+## How fast it is
+
+`npm run bench` times small programs (`bench/kernels.c`, by GCC's `-O3` for
+the baseline) here and on the CPU itself. In milliseconds, compiling included,
+on a Ryzen 5 5600 with Node.js 26:
+
+|                                 | native | JavaScript | WebAssembly |
+| ------------------------------- | -----: | ---------: | ----------: |
+| `fib`: calls                    |     60 |        419 |         268 |
+| `sieve`: bytes, far apart       |     95 |        499 |         303 |
+| `sha`: 32-bit integers          |     27 |        232 |          99 |
+| `mix`: 64-bit products          |    275 |       1908 |         290 |
+| `sort`: `qsort`                 |     65 |       1292 |         351 |
+| `text`: bytes in a row          |    179 |        484 |         431 |
+| `machine`: a jump table         |    179 |        845 |         399 |
+| `mandelbrot`: doubles           |    246 |       1171 |         402 |
+| `bodies`: doubles, in memory    |     32 |        471 |         188 |
+| `matrix`: floats in vectors     |     32 |       2427 |         293 |
+| times native's (geometric mean) |      1 |        8.8 |         3.3 |
 
 ## What there is
 
@@ -66,7 +100,7 @@ it doesn't know for less than it is), its name `x86-64.js`.
 
 `npm test` does each instruction, in random forms on random operands, here and
 on the CPU it runs on, and compares everything they leave; then random
-sequences of them, and a program. On anything but x86-64 Linux with AVX2 and a
+sequences of them, and a program, for either backend. On anything but x86-64 Linux with AVX2 and a
 C compiler those are skipped.
 
 ## What there isn't
