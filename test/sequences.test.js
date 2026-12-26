@@ -11,7 +11,7 @@ import { AVX, INTEGER, LATER, VECTOR, vexed } from "./instructions.js";
 const ROOM = 100;
 /** Those that go elsewhere, or whose address matters. */
 const ALONE =
-  /^(jcc|loop|call|fault|pushf|leave|enter|string|rep string|xlat|push|pop)/;
+  /^(jcc|loop|call|fault|pushf|leave|enter|string|rep string|xlat|push|pop|iretq)/;
 const integer = Object.entries(INTEGER).filter(([name]) => !ALONE.test(name));
 const vector = Object.entries(VECTOR).filter(
   ([name]) => !/cvt|rcp|rsqrt/.test(name),

@@ -3,6 +3,8 @@
 ## Unreleased
 
 - `iretq`, with which Windows goes on after an exception.
+- `lsl`, with which Windows finds out which CPU it's on: `limits` says what
+  it gives.
 
 ## 0.2.1
 

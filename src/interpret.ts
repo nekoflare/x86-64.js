@@ -86,6 +86,8 @@ export type Identity = {
   /** The selectors that `iretq` may go to: those there are. */
   cs: number;
   ss: number;
+  /** What `lsl` says of segments, by their selectors without the lowest 2 bits. */
+  limits: ReadonlyMap<number, number>;
 };
 
 /** A page of code: what its instructions are, by where they begin, as far as they've been run. */
@@ -1432,6 +1434,12 @@ export function createInterpreter(
   run[Op.Syscall] = call(0);
   run[Op.Sysenter] = call(1);
   run[Op.Cpuid] = cpuid;
+  run[Op.Lsl] = (i) => {
+    const limit = identity.limits.get(get(i, i.s, 2) & 0xfffc);
+    if (limit === undefined) return setFlags(flags() & ~ZF);
+    setFlags(flags() | ZF);
+    setReg(i.d, i.size, limit | 0, 0);
+  };
   run[Op.Rdtsc] = () => {
     const t = identity.cycles();
     setReg(RAX, 4, t % 4294967296, 0);

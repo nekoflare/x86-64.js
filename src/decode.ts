@@ -721,6 +721,13 @@ function twoByte(i: Insn, wide: boolean, v: number): void {
     case 0xa2:
       i.op = Op.Cpuid;
       return;
+    case 0x03:
+      modrm(i);
+      i.op = Op.Lsl;
+      i.size = v;
+      i.d = G(v);
+      i.s = E(2);
+      return;
 
     // ---------------------------------------------------- moving xmm registers
     case 0x10:

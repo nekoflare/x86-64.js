@@ -76,6 +76,8 @@ export const enum Op {
   Syscall,
   Sysenter,
   Cpuid,
+  /** A segment's limit, if there is such a segment. */
+  Lsl,
   Rdtsc,
   /** An exception: `aux` is its vector. */
   Trap,

@@ -64,6 +64,12 @@ export type Options = {
    * aren't said being as Linux has them. They're of no other use here.
    */
   selectors?: { [name in "es" | "cs" | "ss" | "ds" | "fs" | "gs"]?: number };
+  /**
+   * The limits of other segments, by their selectors: `lsl` tells them. (Of
+   * those in `selectors` it's 4 GiB.) Systems hide there which CPU it is:
+   * Windows in 0x53's, Linux in 0x7b's.
+   */
+  limits?: { [selector: number]: number };
   /** The time stamp counter; by default, microseconds. */
   cycles?: () => number;
   /**
@@ -132,6 +138,11 @@ export function createX86(options: Options) {
   const selectors = (["es", "cs", "ss", "ds", "fs", "gs"] as const).map(
     (name, n) => (given[name] ?? SELECTORS[n]) & 0xffff,
   );
+  const limits = new Map<number, number>();
+  for (const selector of selectors)
+    if (selector > 3) limits.set(selector & 0xfffc, 0xffffffff);
+  for (const [selector, limit] of Object.entries(options.limits ?? {}))
+    limits.set(Number(selector) & 0xfffc, limit);
   const sse = createSse(S);
   const x87 = createX87(M);
   const I = createInterpreter(
@@ -144,6 +155,7 @@ export function createX86(options: Options) {
       name: options.name ?? "x86-64.js",
       cs: selectors[1],
       ss: selectors[2],
+      limits,
       cycles:
         options.cycles ??
         (() =>

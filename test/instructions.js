@@ -542,6 +542,19 @@ def("iretq", (r) => {
     ALL,
   ];
 });
+// (0: none; 0x10: the kernel's own.)
+const SEGMENTS = [0x33, 0x2b, 0x30, 0x28, 0, 3, 0x10];
+const WIDTHS = [[], [0x66], [0x48]];
+def("lsl", (r) => [
+  // mov ecx, it; lsl eax, ecx
+  [0xb9, r.pick(SEGMENTS), 0, 0, 0, ...r.pick(WIDTHS), 0x0f, 0x03, 0xc1],
+  ALL,
+]);
+def("push, lsl of memory, pop", (r) => [
+  // push it; lsl eax, [rsp]; pop rcx
+  [0x6a, r.pick(SEGMENTS), ...r.pick(WIDTHS), 0x0f, 0x03, 0x04, 0x24, 0x59],
+  ALL,
+]);
 def("string", (r) => [
   [
     ...(r.below(2) ? [] : []),
