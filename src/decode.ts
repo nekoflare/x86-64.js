@@ -541,6 +541,11 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
       i.op = Op.Trap;
       i.aux = 13;
       return;
+    case 0xcf:
+      // (`iretd` would go to 32-bit code, or below 4 GiB: nobody has that.)
+      if (v !== 8) return;
+      i.op = Op.Iret;
+      return;
     case 0xd7:
       i.op = Op.Xlat;
       return;

@@ -128,6 +128,10 @@ export function createX86(options: Options) {
     words(Own.Read, LOW_PAGES),
     words(Own.Write, LOW_PAGES),
   );
+  const given = options.selectors ?? {};
+  const selectors = (["es", "cs", "ss", "ds", "fs", "gs"] as const).map(
+    (name, n) => (given[name] ?? SELECTORS[n]) & 0xffff,
+  );
   const sse = createSse(S);
   const x87 = createX87(M);
   const I = createInterpreter(
@@ -138,6 +142,8 @@ export function createX86(options: Options) {
     {
       vendor: options.vendor ?? "GenuineIntel",
       name: options.name ?? "x86-64.js",
+      cs: selectors[1],
+      ss: selectors[2],
       cycles:
         options.cycles ??
         (() =>
@@ -152,10 +158,6 @@ export function createX86(options: Options) {
 
   const pages: (Page | undefined)[] = new Array(byteLength / PAGE);
   const window = new Uint8Array(2 * LONGEST);
-  const given = options.selectors ?? {};
-  const selectors = (["es", "cs", "ss", "ds", "fs", "gs"] as const).map(
-    (name, n) => (given[name] ?? SELECTORS[n]) & 0xffff,
-  );
 
   /** The instruction at an address of a page's. */
   function fetch(page: Page, lo: number, hi: number): Insn {

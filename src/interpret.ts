@@ -83,6 +83,9 @@ export type Identity = {
   name: string;
   /** The time stamp counter. */
   cycles(): number;
+  /** The selectors that `iretq` may go to: those there are. */
+  cs: number;
+  ss: number;
 };
 
 /** A page of code: what its instructions are, by where they begin, as far as they've been run. */
@@ -1304,6 +1307,20 @@ export function createInterpreter(
     const f = pop();
     release(8);
     setEflags(f);
+  };
+  run[Op.Iret] = () => {
+    // All of it's read before anything changes: it may fail.
+    const lo = S[2 * RSP];
+    const [to, cs, f, rsp, ss] = [0, 8, 16, 24, 32].map((n) => {
+      const at = (lo + n) | 0;
+      const over = at >>> 0 < lo >>> 0 ? 1 : 0;
+      return [read64(at, S[2 * RSP + 1] + over), upper[0]];
+    });
+    if ((cs[0] & 0xffff) !== identity.cs || (ss[0] & 0xffff) !== identity.ss)
+      exception(13);
+    setEflags(f[0]);
+    [S[2 * RSP], S[2 * RSP + 1]] = rsp;
+    [next, nextHi] = to;
   };
   run[Op.CallInd] = (i) => {
     const to = get(i, i.s, 8);

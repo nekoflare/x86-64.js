@@ -520,6 +520,28 @@ def("call", (r) => [
   ]),
   ALL,
 ]);
+def("iretq", (r) => {
+  const number = (n) => [0, 8, 16, 24].map((by) => (n >>> by) & 255);
+  // (Now and then to segments that aren't any.)
+  const [cs, ss] = r.pick([
+    ...[0x33, 0x33, 0x33].map((cs) => [cs, 0x2b]),
+    ...[
+      [0x2b, 0x2b],
+      [0, 0x2b],
+      [0x33, 0x33],
+      [0x33, 0],
+    ],
+  ]);
+  return [
+    [
+      ...[0x6a, ss, 0x54], // push ss; push rsp
+      ...[0x68, ...number(0x202 | (r.u32() & 0xcd5))], // push flags
+      ...[0x6a, cs, 0x48, 0x8d, 0x05, 4, 0, 0, 0, 0x50], // push cs; push where
+      ...[0x48, 0xcf, 0xcc, 0xb0, 77], // iretq; int3; where: mov al, 77
+    ],
+    ALL,
+  ];
+});
 def("string", (r) => [
   [
     ...(r.below(2) ? [] : []),

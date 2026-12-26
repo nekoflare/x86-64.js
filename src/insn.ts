@@ -47,6 +47,8 @@ export const enum Op {
   Call,
   CallInd,
   Ret,
+  /** rip, CS, RFLAGS, rsp and SS from the stack: `iretq`. */
+  Iret,
   Jmp,
   JmpInd,
   /** `aux` is the condition. */

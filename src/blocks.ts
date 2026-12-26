@@ -146,6 +146,7 @@ export function ends(i: Insn): boolean {
     case Op.Call:
     case Op.CallInd:
     case Op.Ret:
+    case Op.Iret:
     case Op.Jmp:
     case Op.JmpInd:
     case Op.Jcc:
@@ -179,8 +180,9 @@ export function onlyOne(i: Insn): boolean {
   }
   return false;
 }
-/** Whether it's never compiled code's: a call of the system's, an exception. */
+/** Whether it's never compiled code's: a call of the system's, an exception, the way back from one. */
 export const stops = (i: Insn): boolean =>
+  i.op === Op.Iret ||
   i.op === Op.Syscall ||
   i.op === Op.Sysenter ||
   i.op === Op.Trap ||

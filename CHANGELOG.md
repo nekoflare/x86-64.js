@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `iretq`, with which Windows goes on after an exception.
+
 ## 0.2.1
 
 - `mov` from a segment register, which Windows' exceptions need. What's in
