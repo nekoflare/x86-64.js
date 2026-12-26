@@ -103,10 +103,10 @@ export function createMemory(
       S[FRESH] = 1;
       return found | (lo & 4095);
     }
-    // (47 bits of addresses, and those of the upper half: not a program's.)
-    if (hi >>> 0 >= 0x8000) fault(lo, hi, access);
-    const found = translate(hi * 0x100000 + (lo >>> 12), access);
-    if (found < 0) fault(lo, hi, access);
+    // (Addresses are 48 bits, sign-extended: there are none in between.)
+    if ((hi << 16) >> 16 !== hi) fault(lo, hi, access);
+    const found = translate((hi >>> 0) * 0x100000 + (lo >>> 12), access);
+    if (!(found >= 0)) fault(lo, hi, access);
     if (access === Access.Write && code[found >>> 12] !== 0)
       written(found >>> 12);
     return found | (lo & 4095);

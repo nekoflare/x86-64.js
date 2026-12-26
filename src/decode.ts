@@ -448,11 +448,17 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
     case 0xa1:
     case 0xa2:
     case 0xa3: {
-      // (An address of 8 bytes: what's above 4 GiB of it doesn't fit disp.)
       i.disp = dword();
-      if (!i.a32 && dword() !== i.disp >> 31) return;
-      i.op = Op.Mov;
       i.size = size;
+      const above = i.a32 ? i.disp >> 31 : dword();
+      if (above !== i.disp >> 31) {
+        // (An address of 8 bytes, which doesn't fit disp.)
+        i.op = Op.MovFar;
+        i.immHi = above;
+        i.aux = c & 2;
+        return;
+      }
+      i.op = Op.Mov;
       i.d = c & 2 ? MEM : 0;
       i.s = c & 2 ? 0 : MEM;
       return;

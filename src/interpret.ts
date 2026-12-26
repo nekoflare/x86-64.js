@@ -1434,6 +1434,15 @@ export function createInterpreter(
   run[Op.Syscall] = call(0);
   run[Op.Sysenter] = call(1);
   run[Op.Cpuid] = cpuid;
+  run[Op.MovFar] = (i) => {
+    const lo = address(i);
+    const hi = (EH - (i.disp >> 31) + i.immHi) | 0;
+    if (i.aux) storeAt(lo, hi, i.size, getReg(RAX, i.size), H);
+    else {
+      const v = loadAt(lo, hi, i.size);
+      setReg(RAX, i.size, v, H);
+    }
+  };
   run[Op.Lsl] = (i) => {
     const limit = identity.limits.get(get(i, i.s, 2) & 0xfffc);
     if (limit === undefined) return setFlags(flags() & ~ZF);

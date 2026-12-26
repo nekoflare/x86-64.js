@@ -78,6 +78,8 @@ export const enum Op {
   Cpuid,
   /** A segment's limit, if there is such a segment. */
   Lsl,
+  /** mov between rax and an address of 64 bits: disp and immHi; aux: to there. */
+  MovFar,
   Rdtsc,
   /** An exception: `aux` is its vector. */
   Trap,

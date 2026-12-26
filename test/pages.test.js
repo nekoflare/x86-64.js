@@ -47,6 +47,54 @@ for (const [how, options] of [
   ["compiled", { threshold: 0 }],
   ["to WebAssembly", { threshold: 0, backend: "webassembly" }],
 ]) {
+  test(`mov with an address of 64 bits, ${how}`, () => {
+    // Where Windows' drivers have the time, and one that isn't negative.
+    for (const address of [0xfffff78000000014n, 0x0000123456789ff0n]) {
+      const { threshold, backend } = options;
+      const memory = room(16 * PAGE, backend);
+      const u8 = new Uint8Array(memory.buffer ?? memory);
+      const cpu = createX86({
+        memory,
+        threshold,
+        backend,
+        translate: (page) =>
+          page === CODE
+            ? PAGE
+            : page === Number(address >> 12n)
+              ? 2 * PAGE
+              : -1,
+      });
+      const at = 2 * PAGE + Number(address & 0xfffn);
+      const bytes = Array.from({ length: 8 }, (_, n) =>
+        Number((address >> BigInt(8 * n)) & 255n),
+      );
+      const go = (...code) => {
+        u8.set([...code, 0x0f, 0x05], PAGE);
+        cpu.wrote(PAGE);
+        cpu.pc = CODE * PAGE;
+        assert.equal(cpu.run(() => false), Exit.Call);
+        return [cpu.registers[0] >>> 0, cpu.registers[1] >>> 0];
+      };
+      const fill = () => u8.set([1, 2, 3, 0x84, 5, 6, 7, 0x88], at);
+      fill();
+      assert.deepEqual(go(0x48, 0xa1, ...bytes), [0x84030201, 0x88070605]);
+      assert.deepEqual(go(0xa0, ...bytes), [0x84030201, 0x88070605]);
+      assert.deepEqual(go(0xa1, ...bytes), [0x84030201, 0]);
+      assert.deepEqual(go(0x66, 0xa1, ...bytes), [0x84030201, 0]);
+      const stored = [
+        [[0x48, 0xa3], [9, 10, 11, 12, 13, 14, 15, 16]],
+        [[0xa3], [9, 10, 11, 12, 5, 6, 7, 0x88]],
+        [[0x66, 0xa3], [9, 10, 3, 0x84, 5, 6, 7, 0x88]],
+        [[0xa2], [9, 2, 3, 0x84, 5, 6, 7, 0x88]],
+      ];
+      for (const [code, expected] of stored) {
+        fill();
+        [cpu.registers[0], cpu.registers[1]] = [0x0c0b0a09, 0x100f0e0d];
+        go(...code, ...bytes);
+        assert.deepEqual([...u8.subarray(at, at + 8)], expected);
+      }
+    }
+  });
   test(`an instruction on two pages, ${how}`, () => {
     // inc rax, three times; syscall
     const inc = [0x48, 0xff, 0xc0];

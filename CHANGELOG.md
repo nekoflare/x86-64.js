@@ -3,6 +3,9 @@
 ## Unreleased
 
 - `iretq`, with which Windows goes on after an exception.
+- `mov` between `rax` and an address of 64 bits, with which Windows' drivers
+  read the time. `translate` is asked for pages in the upper half of memory
+  as well, where systems have their own.
 - `lsl`, with which Windows finds out which CPU it's on: `limits` says what
   it gives.
 
