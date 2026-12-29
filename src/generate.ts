@@ -15,6 +15,7 @@
 import { ends, goesOut, onlyOne, reads, stops, writes } from "./blocks.js";
 import type { Block } from "./blocks.js";
 import {
+  AF,
   Alu,
   CF,
   Cc,
@@ -105,6 +106,7 @@ const IMPORTS: { [name: string]: Signature } = {
   reach: [[I32, I32, I32], [I32]],
   perform: [[I32, I32], [I32]],
   condition: [[I32], [I32]],
+  flags: [[], [I32]],
   went: [[I32, I32], []],
   sse: [[I32, I32, I32, I32], []],
   whole: [[I32, I32, I32, I32, I32], []],
@@ -132,6 +134,28 @@ export type Made = {
 type Value = () => void;
 /** The same, of a half of a vector (0, 1). */
 type Vector = (half: number) => void;
+
+/**
+ * What arithmetic came to, which may be a NaN: that has to be made by sse.ts
+ * then, which knows whose bits it has. What's made of a NaN is one, too, so
+ * it's enough to look at what came last of all, before anybody else gets it:
+ * if there is one, all of them are made again, one after another.
+ */
+type Result = {
+  /** Of one number only, which is in `out` alone, `rest` being what's above it; doubles, or floats. */
+  one: boolean;
+  long: boolean;
+  out: number;
+  rest: Source;
+  /** An infinity is looked at, too: it may be of a division by 0. */
+  finite: boolean;
+  /** Something later is a NaN if this is. */
+  covered: boolean;
+  /** Leaves 16 bytes on the stack that are right whatever they are. */
+  again: Value;
+};
+/** 16 bytes: such a result, or a local that stays what it is until they're looked at. */
+type Source = Result | number;
 
 type Flags =
   /** In the state. */
@@ -163,14 +187,16 @@ type About = {
   vneeds: number;
 };
 
+/** What an address is of, but for what's added: base + (index << scale); or RIP, for the page the region is at. */
+type Way = { base: number; index: number; scale: number };
 /** What a block does that says which accesses are near each other, in order. */
 type Event =
   /** A register (all, below 0) gets something else, or goes on by so much. */
   | { is: "set"; r: number; by: number | null }
-  /** Memory, by way of a register, or (below 0) not of one alone. */
+  /** Memory, by way of registers, or (null) of what else there is. */
   | {
       is: "access";
-      r: number;
+      way: Way | null;
       disp: number;
       size: number;
       write: boolean;
@@ -253,6 +279,23 @@ const SAME: { [op: number]: V } = {
   [Sse.Pmulld]: V.I32x4Mul,
   [Sse.Pmaddwd]: V.I32x4DotS,
 };
+/** What some of them make of a register and itself, whatever it has: each word of it. */
+const ITSELF: { [op: number]: number } = {
+  [Sse.Xor]: 0,
+  [Sse.Andn]: 0,
+  [Sse.Psubb]: 0,
+  [Sse.Psubw]: 0,
+  [Sse.Psubd]: 0,
+  [Sse.Psubq]: 0,
+  [Sse.Pcmpgtb]: 0,
+  [Sse.Pcmpgtw]: 0,
+  [Sse.Pcmpgtd]: 0,
+  [Sse.Pcmpgtq]: 0,
+  [Sse.Pcmpeqb]: -1,
+  [Sse.Pcmpeqw]: -1,
+  [Sse.Pcmpeqd]: -1,
+  [Sse.Pcmpeqq]: -1,
+};
 /** Shuffles of d and s that are always the same. */
 const SHUFFLES: { [op: number]: number[] } = {
   [Sse.Unpcklps]: words(0, 4, 1, 5),
@@ -305,6 +348,15 @@ const ARITHMETIC: { [op: number]: Forms } = {
   [Sse.Mulps]: [V.F32x4Mul, V.F64x2Mul, W.F32Mul, W.F64Mul],
   [Sse.Divps]: [V.F32x4Div, V.F64x2Div, W.F32Div, W.F64Div],
 };
+const ROOT: Forms = [V.F32x4Sqrt, V.F64x2Sqrt, W.F32Sqrt, W.F64Sqrt];
+/** Whether it's of what's a NaN wherever an operand is one: see `Result`. */
+const passesOn = (what: Sse): boolean =>
+  ARITHMETIC[what & ~3] !== undefined ||
+  (what & ~3) === Sse.Sqrtps ||
+  what === Sse.Cvtss2sd ||
+  what === Sse.Cvtsd2ss;
+/** How many results there may be that nobody has looked at yet: each is made again wherever a region may be left. */
+const UNSEEN = 8;
 
 /** Whether it's about vectors, and which of those it changes, if any. */
 const ofVectors = (i: Insn): boolean => i.op >= Op.XMov && i.op <= Op.VZero;
@@ -342,6 +394,8 @@ export function generate(
   guest: { offset: number; shared: boolean },
   /** Whether the engine's a * b + c is rounded once. */
   fused: boolean,
+  /** Whether it has relaxed shuffles and choices. */
+  relaxed: boolean,
 ): Made {
   const first = roots[0];
   const page = entry & -PAGE;
@@ -386,7 +440,6 @@ export function generate(
   let vsets = 0;
   /** All it has anything to do with. */
   let used = 0;
-  let vused = 0;
 
   let insn!: Insn;
   let pc = 0;
@@ -477,24 +530,204 @@ export function generate(
   const slot = (x: number): number => (vectors[x] ??= c.local(V128));
   const vbit = (x: number): number => (x < 16 ? 1 << x : 1 << (x - 16));
   const getV = (x: number): void => {
-    vused |= vbit(x);
+    const r = held.get(x);
+    if (r !== undefined) return full(r);
     vasks |= vbit(x) & ~vsets;
     from(slot(x));
   };
   const setV = (x: number): void => {
     c.set(slot(x));
-    vused |= vbit(x);
+    held.delete(x);
+    changed(x);
+  };
+  const changed = (x: number): void => {
+    slot(x);
     vdirty |= vbit(x);
     vsets |= vbit(x);
     if (x >= UPPER_HALF) bare &= ~vbit(x - UPPER_HALF);
   };
-  const nothing = (): void => c.v128([0, 0, 0, 0]);
+  const same = (word: number): void => c.v128([word, word, word, word]);
+  const nothing = (): void => same(0);
   /** What's above 16 bytes of a register is 0. */
   function clear(x: number): void {
     if ((bare >> x) & 1) return;
     nothing();
     setV(x + UPPER_HALF);
     bare |= 1 << x;
+  }
+
+  // Results that nobody has looked at yet.
+
+  const unseen: Result[] = [];
+  /** Registers that have one of them, which their own locals don't yet. */
+  const held = new Map<number, Result>();
+  /** Locals that are nobody else's until they've been looked at. */
+  const lasting = new Map<Type, { all: number[]; used: number }>();
+  /** What's on the stack, in one of those. */
+  function last(t: Type): number {
+    let s = lasting.get(t);
+    if (s === undefined) lasting.set(t, (s = { all: [], used: 0 }));
+    if (s.used === s.all.length) s.all.push(c.local(t));
+    const n = s.all[s.used++];
+    c.set(n);
+    return n;
+  }
+  function full(s: Source): void {
+    if (typeof s === "number") return from(s);
+    if (!s.one) return from(s.out);
+    full(s.rest);
+    from(s.out);
+    c.lane(s.long ? V.F64x2Replace : V.F32x4Replace, 0);
+  }
+  /** Its lower number. */
+  function lowest(s: Source, long: boolean): void {
+    if (typeof s !== "number" && s.one && s.long === long) return from(s.out);
+    full(s);
+    c.lane(long ? V.F64x2Extract : V.F32x4Extract, 0);
+  }
+  /** What a register has now. */
+  function source(x: number): Source {
+    const r = held.get(x);
+    if (r !== undefined) return r;
+    getV(x);
+    return last(V128);
+  }
+  /** An instruction's operand, each half of it that's asked for. */
+  function sources(i: Insn, halves: number[]): Source[] {
+    if (i.s !== MEM) return halves.map((n) => source(i.s + n * UPPER_HALF));
+    const s = operand(i);
+    return halves.map((n) => {
+      s(n);
+      return last(V128);
+    });
+  }
+  /** What's on the stack is a result, which is a NaN if one of `of` is. */
+  function pend(
+    one: boolean,
+    long: boolean,
+    finite: boolean,
+    of: Source[],
+    rest: Source,
+    again: Value,
+  ): Result {
+    for (const s of of)
+      if (typeof s !== "number" && s.one === one && s.long === long)
+        s.covered = true;
+    const out = last(one ? (long ? F64 : Type.F32) : V128);
+    // (What's below its own number is nobody's.)
+    while (typeof rest !== "number" && rest.one && (long || !rest.long))
+      rest = rest.rest;
+    const r = { one, long, out, rest, finite, covered: false, again };
+    unseen.push(r);
+    return r;
+  }
+  function holds(x: number, r: Result): void {
+    changed(x);
+    held.set(x, r);
+  }
+  /** There's room for so many more. */
+  function room(n: number): void {
+    if (unseen.length + n > UNSEEN) settle();
+  }
+  /** Looks at them, and puts them where their registers are. */
+  function look(): void {
+    const ends = unseen.filter((r) => r.finite || !r.covered);
+    /** Whether there's a NaN among them, or an infinity where there mustn't be: their sum is one then. */
+    const any = (one: boolean, long: boolean): boolean => {
+      const all = ends.filter((r) => r.one === one && r.long === long);
+      if (all.length === 0) return false;
+      const pick = (ss: W, sd: W, ps: V, pd: V): void => {
+        if (one) op(long ? sd : ss);
+        else vector(long ? pd : ps);
+      };
+      all.forEach((r, n) => {
+        from(r.out);
+        if (r.finite) {
+          from(r.out);
+          pick(W.F32Sub, W.F64Sub, V.F32x4Sub, V.F64x2Sub);
+        }
+        if (n > 0) pick(W.F32Add, W.F64Add, V.F32x4Add, V.F64x2Add);
+      });
+      const t = c.temp(one ? (long ? F64 : Type.F32) : V128);
+      c.tee(t);
+      from(t);
+      pick(W.F32Ne, W.F64Ne, V.F32x4Ne, V.F64x2Ne);
+      return true;
+    };
+    const doubles = any(false, true);
+    const floats = any(false, false);
+    if (doubles && floats) vector(V.Or);
+    let some = doubles || floats;
+    if (some) vector(V.I32x4Bitmask);
+    for (const long of [true, false]) {
+      if (!any(true, long)) continue;
+      if (some) op(W.I32Or);
+      some = true;
+    }
+    c.seldom();
+    for (const r of unseen) {
+      r.again();
+      if (r.one) c.lane(r.long ? V.F64x2Extract : V.F32x4Extract, 0);
+      c.set(r.out);
+    }
+    c.close();
+    for (const [x, r] of held) {
+      full(r);
+      c.set(slot(x));
+    }
+  }
+  function settle(): void {
+    if (unseen.length === 0) return;
+    look();
+    unseen.length = 0;
+    held.clear();
+    for (const s of lasting.values()) s.used = 0;
+  }
+  /**
+   * Whether an instruction may be done before they've been looked at: it's of
+   * numbers, or has nothing to do with them. Any NaN is as good as another to
+   * those, but only as what it is: floats that are one may be some number as a
+   * double, and what comes of that is another number, not a NaN.
+   */
+  function waits(i: Insn): boolean {
+    const free = (x: number): boolean =>
+      !held.has(x) && !held.has(x + UPPER_HALF);
+    const like = (long: boolean, ...all: number[]): boolean =>
+      all.every(
+        (x) =>
+          x >= 16 ||
+          [x, x + UPPER_HALF].every(
+            (h) => (held.get(h)?.long ?? long) === long,
+          ),
+      );
+    switch (i.op) {
+      case Op.Sse:
+      case Op.VSse: {
+        const v = i.op === Op.Sse || i.v < 0 ? i.d : i.v;
+        if (i.s === v && ITSELF[i.aux] !== undefined) return true;
+        if (!passesOn(i.aux)) return false;
+        // (Conversions have no use for the numbers of what they leave the rest of.)
+        if (i.aux === Sse.Cvtss2sd) return like(false, i.s);
+        if (i.aux === Sse.Cvtsd2ss) return like(true, i.s);
+        return like((i.aux & 1) !== 0, v, i.s);
+      }
+      case Op.VFma:
+        return fused && like((i.aux & 32) !== 0, i.d, i.v, i.s);
+      case Op.XComi:
+        return like(i.size === 8, i.d, i.s);
+      case Op.XToInt:
+        return like(i.aux === 8, i.s);
+      case Op.XMov:
+      case Op.VMov:
+        return i.d !== MEM || free(i.s);
+      case Op.XLoad:
+        return i.s === MEM || free(i.s);
+      case Op.XStore:
+      case Op.XStoreHalf:
+      case Op.XToG:
+        return free(i.s);
+    }
+    return false;
   }
 
   // ---------------------------------------------------- the state
@@ -601,6 +834,7 @@ export function generate(
   const often = (i: Insn): boolean => i.strays >= SOME;
   /** The region is left at the instruction, for the interpreter. */
   function giveUp(): void {
+    if (unseen.length > 0) look();
     let n = places.length;
     if (n > 0 && places[n - 1].i === insn) n--;
     else places.push({ i: insn, knew: often(insn) || stops(insn) });
@@ -617,6 +851,7 @@ export function generate(
 
   /** The interpreter does the instruction, in between. */
   function perform(): void {
+    settle();
     if (measuring) log.push({ is: "set", r: -1, by: null });
     deliver(dirty, vdirty);
     storeFlags(before);
@@ -653,20 +888,29 @@ export function generate(
 
   /**
    * An address: its lower half, and all of it, or -1 if that's all there is.
-   * That of a register and a little (`base`, `disp`) is only worked out by
+   * That of registers and a little (`way`, `disp`) is only worked out by
    * `found`: often it needn't be.
    */
-  type Address = { at: number; all: number; base: number; disp: number };
+  type Address = { at: number; all: number; way: Way | null; disp: number };
 
-  const based = (r: number, disp: number): Address => ({
+  const based = (base: number, disp: number): Address => ({
     at: -1,
     all: -1,
-    base: r,
+    way: { base, index: -1, scale: 0 },
     disp,
   });
   function found(a: Address): Address {
-    if (a.at >= 0) return a;
-    const { base: r, disp } = a;
+    if (a.at >= 0 || a.way === null) return a;
+    const { way, disp } = a;
+    const { base: r, index, scale } = way;
+    if (r === RIP) {
+      code((page + disp) | 0);
+      return { ...a, at: keep(I32) };
+    }
+    if (index >= 0) {
+      indexed(way, disp);
+      return { ...parted(), way, disp };
+    }
     if ((zero >> r) & 1) {
       // (What wraps around comes to the ends, which the maps never have: `EDGE`.)
       get4(r);
@@ -681,14 +925,14 @@ export function generate(
       i64(disp, disp >> 31);
       op(W.I64Add);
     }
-    return { ...parted(), base: r, disp };
+    return { ...parted(), way, disp };
   }
   /** The address on the stack. */
   function parted(): Address {
     const all = temp(I64);
     c.tee(all);
     op(W.I32WrapI64);
-    return { at: keep(I32), all, base: -1, disp: 0 };
+    return { at: keep(I32), all, way: null, disp: 0 };
   }
   /** Leaves base + index << scale + disp on the stack. */
   function sum(i: Insn): void {
@@ -697,38 +941,48 @@ export function generate(
       code((pc + i.len + i.disp) | 0);
       return op(W.I64ExtendI32U);
     }
+    indexed(i, i.disp);
+  }
+  function indexed({ base, index, scale }: Way, disp: number): void {
     let some = false;
-    if (i.base >= 0) {
-      get(i.base);
+    if (base >= 0) {
+      get(base);
       some = true;
     }
-    if (i.index >= 0) {
-      get(i.index);
-      if (i.scale > 0) {
-        i64(i.scale, 0);
+    if (index >= 0) {
+      get(index);
+      if (scale > 0) {
+        i64(scale, 0);
         op(W.I64Shl);
       }
       if (some) op(W.I64Add);
       some = true;
     }
-    if (some && i.disp === 0) return;
-    i64(i.disp, i.disp >> 31);
+    if (some && disp === 0) return;
+    i64(disp, Math.floor(disp / 4294967296));
     if (some) op(W.I64Add);
   }
   function memory(i: Insn): Address {
     const { disp } = i;
     if (i.seg === 0 && !i.a32) {
-      if (i.base === RIP) {
-        code((pc + i.len + disp) | 0);
-        return { at: keep(I32), all: -1, base: -1, disp: 0 };
+      if (i.base === RIP)
+        return based(RIP, (((pc + i.len + disp) | 0) - page) | 0);
+      if (i.index >= 0) {
+        // (The same two are the same, whichever is which.)
+        const { base, index, scale } = i;
+        const turned = scale === 0 && base > index;
+        const way = turned
+          ? { base: index, index: base, scale }
+          : { base, index, scale };
+        return { at: -1, all: -1, way, disp };
       }
-      if (i.base >= 0 && i.index < 0 && disp < EDGE && disp > -EDGE)
+      if (i.base >= 0 && disp < EDGE && disp > -EDGE)
         return based(i.base, disp);
     }
     sum(i);
     if (i.a32) {
       op(W.I32WrapI64);
-      if (i.seg === 0) return { at: keep(I32), all: -1, base: -1, disp: 0 };
+      if (i.seg === 0) return { at: keep(I32), all: -1, way: null, disp: 0 };
       op(W.I64ExtendI32U);
     }
     if (i.seg !== 0) {
@@ -823,85 +1077,117 @@ export function generate(
 
   // Accesses that are near each other.
 
-  /** What the block did, while that's found out; and then, for each of its accesses, how it's done. */
+  /** What the block did, while that's found out. */
   let log: Event[] = [];
-  let seats: (Seat | undefined)[] = [];
-  let windows: Window[] = [];
+  const logs = new Map<Block, Event[]>();
+  /** For each access, how it's done; which one each block's first is; and how many there were. */
+  const seats: (Seat | undefined)[] = [];
+  const windows: Window[] = [];
+  const firsts = new Map<Block, number>();
   let visited = 0;
-  const locals: number[] = [];
-  type Plan = { seats: (Seat | undefined)[]; windows: Window[] };
-  const plans = new Map<Block, Plan>();
-  function plan(events: Event[]): Plan {
-    const seats: (Seat | undefined)[] = [];
-    const windows: Window[] = [];
+  /**
+   * Finds which accesses are near each other: in a block, and in those that are
+   * only come to from it, which its locals are still so for.
+   */
+  function plan(): void {
     type Group = {
-      /** How much more the register is now than it was at first; from where to where they are, seen from there. */
-      moved: number;
+      /** From where to where they are, seen from what the registers were at first. */
       from: number;
       to: number;
       write: boolean;
       aligned: number;
       members: { n: number; at: number }[];
     };
-    const open = new Map<number, Group>();
-    const close = (r: number): void => {
-      const g = open.get(r);
-      open.delete(r);
-      if (g === undefined || g.members.length < 2) return;
-      const window: Window = {
-        local: (locals[windows.length] ??= c.local(I32)),
-        size: g.to - g.from,
-        write: g.write,
-        aligned: g.aligned < 0 ? -1 : (g.aligned - g.from) & 15,
-        first: g.members[0].n,
-        last: g.members[g.members.length - 1].n,
-      };
-      windows.push(window);
-      for (const { n, at } of g.members) seats[n] = { window, at: at - g.from };
-    };
+    /** One of those on the way to a block: how much more the registers are there than they were at first. */
+    type Open = { group: Group; moved: number; way: Way };
     let n = 0;
-    for (const e of events) {
-      if (e.is === "set") {
-        const g = open.get(e.r);
-        if (e.r < 0) for (const r of [...open.keys()]) close(r);
-        else if (e.by === null) close(e.r);
-        else if (g !== undefined) g.moved += e.by;
-        continue;
+    let all: Group[] = [];
+    const walk = (b: Block, open: Map<string, Open>): void => {
+      firsts.set(b, n);
+      /** Those that began in this block: what was only read before it isn't to be written because of it. */
+      const own = new Set<Group>();
+      for (const e of logs.get(b)!) {
+        if (e.is === "set") {
+          if (e.r < 0) open.clear();
+          else
+            for (const [key, o] of open) {
+              const { base, index, scale } = o.way;
+              const times =
+                (base === e.r ? 1 : 0) + (index === e.r ? 1 << scale : 0);
+              if (times === 0) continue;
+              if (e.by === null) open.delete(key);
+              else o.moved += times * e.by;
+            }
+          continue;
+        }
+        const k = n++;
+        if (e.way === null || (e.aligned && e.size > 16)) continue;
+        const { base, index, scale } = e.way;
+        // (What's as far from the program always is on the same page always.)
+        const key =
+          base === RIP
+            ? `${RIP}:${e.disp >> 12}`
+            : `${base}:${index}:${index < 0 ? 0 : scale}`;
+        if (base === RIP && (e.disp & (PAGE - 1)) + e.size > PAGE) continue;
+        let o = open.get(key);
+        if (o !== undefined) {
+          const { group: g, moved } = o;
+          const at = moved + e.disp;
+          if (
+            Math.max(g.to, at + e.size) - Math.min(g.from, at) > SPAN ||
+            (e.write && !g.write && !own.has(g))
+          )
+            o = undefined;
+          else if (e.aligned && g.aligned >= 0 && ((g.aligned ^ at) & 15) !== 0)
+            continue;
+        }
+        if (o === undefined) {
+          const group: Group = {
+            from: e.disp,
+            to: e.disp + e.size,
+            write: false,
+            aligned: -1,
+            members: [],
+          };
+          all.push(group);
+          own.add(group);
+          open.set(key, (o = { group, moved: 0, way: e.way }));
+        }
+        const { group: g, moved } = o;
+        const at = moved + e.disp;
+        if (e.aligned) g.aligned = at & 15;
+        g.from = Math.min(g.from, at);
+        g.to = Math.max(g.to, at + e.size);
+        g.write ||= e.write;
+        g.members.push({ n: k, at });
       }
-      const k = n++;
-      if (e.r < 0 || (e.aligned && e.size > 16)) continue;
-      let g = open.get(e.r);
-      const at = (g?.moved ?? 0) + e.disp;
-      if (
-        g !== undefined &&
-        Math.max(g.to, at + e.size) - Math.min(g.from, at) > SPAN
-      ) {
-        close(e.r);
-        g = undefined;
+      for (const at of new Set(b.next)) {
+        const t = blocks.get(at);
+        if (t === undefined || !follows(b, t)) continue;
+        walk(t, new Map([...open].map(([key, o]) => [key, { ...o }])));
       }
-      if (g === undefined) {
-        g = {
-          moved: 0,
-          from: e.disp,
-          to: e.disp + e.size,
-          write: false,
-          aligned: -1,
-          members: [],
+    };
+    const locals: number[] = [];
+    for (const b of order) {
+      if (firsts.has(b) || b.preds.some((p) => follows(p, b))) continue;
+      all = [];
+      walk(b, new Map());
+      let used = 0;
+      for (const g of all) {
+        if (g.members.length < 2) continue;
+        const window: Window = {
+          local: (locals[used++] ??= c.local(I32)),
+          size: g.to - g.from,
+          write: g.write,
+          aligned: g.aligned < 0 ? -1 : (g.aligned - g.from) & 15,
+          first: g.members[0].n,
+          last: g.members[g.members.length - 1].n,
         };
-        open.set(e.r, g);
+        windows.push(window);
+        for (const { n, at } of g.members)
+          seats[n] = { window, at: at - g.from };
       }
-      const here = g.moved + e.disp;
-      if (e.aligned) {
-        if (g.aligned >= 0 && ((g.aligned ^ here) & 15) !== 0) continue;
-        g.aligned = here & 15;
-      }
-      g.from = Math.min(g.from, here);
-      g.to = Math.max(g.to, here + e.size);
-      g.write ||= e.write;
-      g.members.push({ n: k, at: here });
     }
-    for (const r of [...open.keys()]) close(r);
-    return { seats, windows };
   }
   /** An access is about to be: its place among those near it, if there are any, all of which are looked up at the first. */
   function visit(
@@ -911,15 +1197,15 @@ export function generate(
     aligned: boolean,
   ): Seat | undefined {
     if (measuring) {
-      const { base: r, disp } = a;
-      log.push({ is: "access", r, disp, size, write, aligned });
+      const { way, disp } = a;
+      log.push({ is: "access", way, disp, size, write, aligned });
       return undefined;
     }
     const n = visited++;
     const seat = seats[n];
     if (seat === undefined || seat.window.first !== n) return seat;
     const w = seat.window;
-    const first = found(based(a.base, a.disp - seat.at));
+    const first = found({ ...a, at: -1, all: -1, disp: a.disp - seat.at });
     from(locate(w.write ? Own.Write : Own.Read, first));
     // (Below 0, too, if there's less left of the page, or it isn't aligned, or it's above.)
     i32(PAGE - w.size);
@@ -959,7 +1245,8 @@ export function generate(
   }
   /** It was reached, so the register's upper half is 0: what's higher is nobody's but the interpreter's. */
   function proven(a: Address): void {
-    if (a.base >= 0) zero |= 1 << a.base;
+    if (a.way !== null && a.way.base !== RIP && a.way.index < 0)
+      zero |= 1 << a.way.base;
   }
   /**
    * Reads memory: `how` says with what, from an address on the stack and an
@@ -1173,6 +1460,52 @@ export function generate(
     op(W.Select);
     than(W.F64Gt);
     op(W.Select);
+  }
+  /**
+   * Whether the flags that are read from where a block begins are packed, in
+   * their local, wherever it's come to from. If they're many (a return's: who
+   * knows what's read there), they're in the state, as what they came of.
+   */
+  function packs(b: Block): boolean {
+    let n = 0;
+    for (let f = b.liveIn; f !== 0; f &= f - 1) n++;
+    return n > 0 && n <= 3 && (b.liveIn & AF) === 0;
+  }
+  /** Flags are where a block that's come to from several has them. */
+  function meet(b: Block): void {
+    if (!packs(b)) return storeFlags(b.liveIn);
+    if (flags.at === "packed") return;
+    if (flags.at === "state") loadFlags();
+    else if (flags.at === "floats") packed();
+    else {
+      let some = false;
+      for (const [bit, cc, by] of [
+        [CF, Cc.B, 0],
+        [PF, Cc.P, 2],
+        [ZF, Cc.E, 6],
+        [SF, Cc.S, 7],
+        [OF, Cc.O, 11],
+      ]) {
+        if (!(b.liveIn & bit)) continue;
+        condition(cc);
+        if (by > 0) {
+          i32(by);
+          op(W.I32Shl);
+        }
+        if (some) op(W.I32Or);
+        some = true;
+      }
+    }
+    c.set(a4);
+  }
+  /** The state's, packed, on the stack. */
+  function loadFlags(): void {
+    load(W.I32Load, FLAG_KIND);
+    c.open(W.If, I32);
+    call("flags");
+    c.otherwise();
+    load(W.I32Load, FLAG_A);
+    c.close();
   }
   /** Whether a condition holds: 0 or 1, on the stack. */
   function condition(cc: number): void {
@@ -1956,20 +2289,12 @@ export function generate(
     call("sse");
     loadV(GIVEN);
   }
-  /** What's on the stack stays, if all its numbers are (and finite, if `finite`), or else it's what `otherwise` leaves. */
-  function sure(long: boolean, finite: boolean, otherwise: Value): void {
+  /** What's on the stack stays, if all its numbers are some, or else it's what `otherwise` leaves. */
+  function sure(long: boolean, otherwise: Value): void {
     const r = temp(V128);
     c.tee(r);
-    if (finite) {
-      vector(long ? V.F64x2Abs : V.F32x4Abs);
-      if (long) c.v128([0, 0x7ff00000, 0, 0x7ff00000]);
-      else c.v128([0x7f800000, 0x7f800000, 0x7f800000, 0x7f800000]);
-      vector(long ? V.F64x2Lt : V.F32x4Lt);
-      vector(V.Not);
-    } else {
-      from(r);
-      vector(long ? V.F64x2Ne : V.F32x4Ne);
-    }
+    from(r);
+    vector(long ? V.F64x2Ne : V.F32x4Ne);
     vector(long ? V.I64x2Bitmask : V.I32x4Bitmask);
     c.seldom(V128);
     otherwise();
@@ -1981,7 +2306,6 @@ export function generate(
   function single(
     a: Value,
     long: boolean,
-    finite: boolean,
     make: Value,
     otherwise: Value,
   ): void {
@@ -1993,20 +2317,42 @@ export function generate(
     c.lane(long ? V.F64x2Replace : V.F32x4Replace, 0);
     c.set(r);
     from(t);
-    if (finite) {
-      // (An infinity less itself is no number either.)
-      from(t);
-      op(long ? W.F64Sub : W.F32Sub);
-      const d = temp(long ? F64 : Type.F32);
-      c.tee(d);
-      from(d);
-    } else from(t);
+    from(t);
     op(long ? W.F64Ne : W.F32Ne);
     c.seldom(V128);
     otherwise();
     c.otherwise();
     from(r);
     c.close();
+  }
+  /** 16 bytes, or one number, of what `passesOn`. */
+  function numeric(what: Sse, a: Source, b: Source): Result {
+    const again = (): void =>
+      other(
+        what,
+        () => full(a),
+        () => full(b),
+        0,
+      );
+    if (what === Sse.Cvtss2sd || what === Sse.Cvtsd2ss) {
+      const long = what === Sse.Cvtss2sd;
+      lowest(b, !long);
+      if (typeof b !== "number" && b.one && b.long !== long) b.covered = true;
+      op(long ? W.F64PromoteF32 : W.F32DemoteF64);
+      return pend(true, long, false, [], a, again);
+    }
+    const form = what & 3;
+    const long = (form & 1) !== 0;
+    const one = form > 1;
+    const root = what - form === Sse.Sqrtps;
+    const w = (root ? ROOT : ARITHMETIC[what - form])[form];
+    const of = root ? [b] : [a, b];
+    for (const s of of)
+      if (one) lowest(s, long);
+      else full(s);
+    if (one) op(w as W);
+    else vector(w as V);
+    return pend(one, long, what - form === Sse.Divps, of, a, again);
   }
   /** Compares: all bits of a lane are set where it holds. */
   function compared(long: boolean, a: Value, b: Value, how: number): void {
@@ -2148,28 +2494,6 @@ export function generate(
       for (const [low] of steps(k)) vector(low);
       return;
     }
-    // Arithmetic's four forms follow each other.
-    const form = what & 3;
-    const forms = what < Sse.Sqrtps ? ARITHMETIC[what - form] : undefined;
-    if (forms !== undefined) {
-      const finite = what - form === Sse.Divps;
-      const long = (form & 1) !== 0;
-      if (form < 2) {
-        both(forms[form] as V);
-        return sure(long, finite, otherwise);
-      }
-      return single(
-        a,
-        long,
-        finite,
-        () => {
-          number(a, long);
-          number(s, long);
-          op(forms[form] as W);
-        },
-        otherwise,
-      );
-    }
     switch (what) {
       case Sse.Andn:
         s();
@@ -2206,58 +2530,20 @@ export function generate(
         a();
         return c.shuffle(long ? words(0, 1, 6, 7) : words(0, 5, 6, 7));
       }
-      case Sse.Sqrtps:
-      case Sse.Sqrtpd: {
-        const long = what === Sse.Sqrtpd;
-        s();
-        vector(long ? V.F64x2Sqrt : V.F32x4Sqrt);
-        return sure(long, false, otherwise);
-      }
-      case Sse.Sqrtss:
-      case Sse.Sqrtsd: {
-        const long = what === Sse.Sqrtsd;
-        const root = (): void => {
-          number(s, long);
-          op(long ? W.F64Sqrt : W.F32Sqrt);
-        };
-        return single(a, long, false, root, otherwise);
-      }
       case Sse.Rcpps:
         c.v128([0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000]);
         s();
         vector(V.F32x4Div);
-        return sure(false, false, otherwise);
+        return sure(false, otherwise);
 
       case Sse.Cvtps2pd:
         s();
         vector(V.F64x2PromoteF32x4);
-        return sure(true, false, otherwise);
+        return sure(true, otherwise);
       case Sse.Cvtpd2ps:
         s();
         vector(V.F32x4DemoteF64x2);
-        return sure(false, false, otherwise);
-      case Sse.Cvtss2sd:
-        return single(
-          a,
-          true,
-          false,
-          () => {
-            number(s, false);
-            op(W.F64PromoteF32);
-          },
-          otherwise,
-        );
-      case Sse.Cvtsd2ss:
-        return single(
-          a,
-          false,
-          false,
-          () => {
-            number(s, true);
-            op(W.F32DemoteF64);
-          },
-          otherwise,
-        );
+        return sure(false, otherwise);
       case Sse.Cvtdq2ps:
         s();
         return vector(V.F32x4ConvertI32x4S);
@@ -2285,12 +2571,11 @@ export function generate(
           if (what === Sse.Roundps || what === Sse.Roundpd) {
             s();
             vector(long ? pd : ps);
-            sure(long, false, otherwise);
+            sure(long, otherwise);
           } else
             single(
               a,
               long,
-              false,
               () => {
                 number(s, long);
                 op(long ? sd : ss);
@@ -2322,7 +2607,7 @@ export function generate(
         both(long ? V.F64x2Sub : V.F32x4Sub);
         both(long ? V.F64x2Add : V.F32x4Add);
         c.shuffle(long ? words(0, 1, 6, 7) : words(0, 5, 2, 7));
-        return sure(long, false, otherwise);
+        return sure(long, otherwise);
       }
       case Sse.Haddps:
       case Sse.Haddpd:
@@ -2334,7 +2619,7 @@ export function generate(
         shuffled(a, s, long ? words(2, 3, 6, 7) : words(1, 3, 5, 7));
         if (long) vector(adds ? V.F64x2Add : V.F64x2Sub);
         else vector(adds ? V.F32x4Add : V.F32x4Sub);
-        return sure(long, false, otherwise);
+        return sure(long, otherwise);
       }
 
       case Sse.Shufps:
@@ -2409,7 +2694,7 @@ export function generate(
         s();
         c.v128([0x8f8f8f8f, 0x8f8f8f8f, 0x8f8f8f8f, 0x8f8f8f8f]);
         vector(V.And);
-        return vector(V.Swizzle);
+        return vector(relaxed ? V.RelaxedSwizzle : V.Swizzle);
       case Sse.Blendps:
       case Sse.Pblendd:
         return shuffled(
@@ -2440,15 +2725,19 @@ export function generate(
       case Sse.Pblendvb:
         s();
         a();
+        // (Which are below 0: CPUs have no shifts of 1 and 8 bytes for that.)
+        nothing();
         mask();
         if (what === Sse.Pblendvb) {
-          i32(7);
-          vector(V.I8x16ShrS);
-        } else {
-          i32(what === Sse.Blendvps ? 31 : 63);
-          vector(what === Sse.Blendvps ? V.I32x4ShrS : V.I64x2ShrS);
+          vector(V.I8x16GtS);
+          return vector(relaxed ? V.I8x16Laneselect : V.Bitselect);
         }
-        return vector(V.Bitselect);
+        if (what === Sse.Blendvps) {
+          vector(V.I32x4GtS);
+          return vector(relaxed ? V.I32x4Laneselect : V.Bitselect);
+        }
+        vector(V.I64x2GtS);
+        return vector(relaxed ? V.I64x2Laneselect : V.Bitselect);
       case Sse.Insertps: {
         const to = (imm >> 4) & 3;
         shuffled(
@@ -2636,8 +2925,25 @@ export function generate(
   /** AVX's of each half: d = f(v, s), or f(s). */
   function each(i: Insn): void {
     const { d, aux: what, imm } = i;
-    const s = i.s === IMM ? null : operand(i);
     const v = i.v < 0 ? d : i.v;
+    if (i.s === v && ITSELF[what] !== undefined) {
+      same(ITSELF[what]);
+      setV(d);
+      if (i.vex === 1 || ITSELF[what] === 0) return clear(d);
+      same(ITSELF[what]);
+      return setV(d + UPPER_HALF);
+    }
+    if (passesOn(what)) {
+      const halves = i.vex === 1 ? [0] : [0, 1];
+      room(halves.length);
+      const s = sources(i, halves);
+      halves
+        .map((n) => numeric(what, source(v + n * UPPER_HALF), s[n]))
+        .forEach((r, n) => holds(d + n * UPPER_HALF, r));
+      if (i.vex === 1) clear(d);
+      return;
+    }
+    const s = i.s === IMM ? null : operand(i);
     const counts = what >= Sse.Psrlw && what <= Sse.Psllq;
     const half = (n: number): void =>
       vectorOf(
@@ -2776,57 +3082,69 @@ export function generate(
   /** FMA's: the engine's own, if that's rounded once; what's a NaN, and all of it if not, is sse.ts's. */
   function multiplyAdd(i: Insn): void {
     const { d, v, aux: how } = i;
-    const s = operand(i);
     const kind = how & 7;
     const form = (how >> 3) & 3;
-    const doubles = (how & 32) !== 0;
+    const long = (how & 32) !== 0;
     const one = (how & 64) !== 0;
-    const D: Vector = (n) => getV(d + n * UPPER_HALF);
-    const O: Vector = (n) => getV(v + n * UPPER_HALF);
-    const [x, y, z] =
-      form === 0 ? [D, s, O] : form === 1 ? [O, D, s] : [O, s, D];
-    const half = (n: number): void => {
-      const theirs = (): void => {
-        storeV(GIVEN, () => D(n));
-        storeV(OTHER, () => O(n));
-        storeV(TEMP, () => s(n));
-        for (const k of [GIVEN, OTHER, TEMP, how, 0]) i32(k);
-        call("fma");
-        loadV(GIVEN);
-      };
-      if (!fused) return theirs();
-      x(n);
-      y(n);
-      z(n);
-      if (kind > 3) {
-        // (Every other one is taken away.)
-        const [e, o] = kind === 4 ? [0x80000000, 0] : [0, 0x80000000];
-        c.v128(doubles ? [0, e, 0, o] : [e, o, e, o]);
-        vector(V.Xor);
-      } else if (kind & 1) vector(doubles ? V.F64x2Neg : V.F32x4Neg);
-      const minus = kind < 4 && (kind & 2) !== 0;
-      if (doubles) vector(minus ? V.F64x2Nmadd : V.F64x2Madd);
-      else vector(minus ? V.F32x4Nmadd : V.F32x4Madd);
-      if (!one) return sure(doubles, false, theirs);
-      const r = keep(V128);
-      single(
-        () => D(n),
-        doubles,
-        false,
-        () => number(() => from(r), doubles),
-        theirs,
-      );
+    const halves = one || i.vex === 1 ? [0, 1].slice(0, 1) : [0, 1];
+    const theirs = (D: Value, O: Value, s: Value): void => {
+      storeV(GIVEN, D);
+      storeV(OTHER, O);
+      storeV(TEMP, s);
+      for (const k of [GIVEN, OTHER, TEMP, how, 0]) i32(k);
+      call("fma");
+      loadV(GIVEN);
     };
-    half(0);
-    if (one || i.vex === 1) {
-      setV(d);
-      return clear(d);
+    if (!fused) {
+      const s = operand(i);
+      const done = halves.map((n) => {
+        const at = n * UPPER_HALF;
+        theirs(
+          () => getV(d + at),
+          () => getV(v + at),
+          () => s(n),
+        );
+        return keep(V128);
+      });
+      done.forEach((t, n) => {
+        from(t);
+        setV(d + n * UPPER_HALF);
+      });
+    } else {
+      room(halves.length);
+      const s = sources(i, halves);
+      const made = halves.map((n) => {
+        const D = source(d + n * UPPER_HALF);
+        const O = source(v + n * UPPER_HALF);
+        const of =
+          form === 0 ? [D, s[n], O] : form === 1 ? [O, D, s[n]] : [O, s[n], D];
+        for (const x of of) {
+          if (one && typeof x !== "number" && x.one && x.long === long) {
+            from(x.out);
+            vector(long ? V.F64x2Splat : V.F32x4Splat);
+          } else full(x);
+        }
+        if (kind > 3) {
+          // (Every other one is taken away.)
+          const [e, o] = kind === 4 ? [0x80000000, 0] : [0, 0x80000000];
+          c.v128(long ? [0, e, 0, o] : [e, o, e, o]);
+          vector(V.Xor);
+        } else if (kind & 1) vector(long ? V.F64x2Neg : V.F32x4Neg);
+        const minus = kind < 4 && (kind & 2) !== 0;
+        if (long) vector(minus ? V.F64x2Nmadd : V.F64x2Madd);
+        else vector(minus ? V.F32x4Nmadd : V.F32x4Madd);
+        if (one) c.lane(long ? V.F64x2Extract : V.F32x4Extract, 0);
+        return pend(one, long, false, of, D, () =>
+          theirs(
+            () => full(D),
+            () => full(O),
+            () => full(s[n]),
+          ),
+        );
+      });
+      made.forEach((r, n) => holds(d + n * UPPER_HALF, r));
     }
-    const low = keep(V128);
-    half(1);
-    setV(d + UPPER_HALF);
-    from(low);
-    setV(d);
+    if (halves.length === 1) clear(d);
   }
 
   // ---------------------------------------------------- each instruction
@@ -2838,6 +3156,7 @@ export function generate(
     if (often(i) && (i.d === MEM || i.s === MEM || onlyOne(i)))
       return perform();
     if (ofVectors(i)) {
+      if (!waits(i)) settle();
       if (!vectorial(i)) perform();
     } else if (!integral(i)) perform();
   }
@@ -3051,10 +3370,10 @@ export function generate(
         return true;
       case Op.Mul:
       case Op.Imul1: {
-        if (size < 4 || live !== 0) return false;
+        if (size < 4) return false;
         const b = value(i, i.s, size);
         const signs = i.op === Op.Imul1;
-        flags = { at: "nowhere" };
+        const asked = (live & (CF | OF)) !== 0;
         if (!long) {
           const w = signs ? W.I64ExtendI32S : W.I64ExtendI32U;
           get4(RAX);
@@ -3062,6 +3381,19 @@ export function generate(
           b();
           op(w);
           op(W.I64Mul);
+          if (asked) {
+            const r = temp(I64);
+            c.tee(r);
+            from(r);
+            if (signs) op(W.I64Extend32S);
+            else {
+              i64(-1, 0);
+              op(W.I64And);
+            }
+            op(W.I64Ne);
+            overflowed();
+            from(r);
+          } else none();
           product();
           return true;
         }
@@ -3071,6 +3403,19 @@ export function generate(
         a();
         b();
         op(W.I64Mul);
+        const l = keep(I64);
+        if (asked) {
+          // (Whether the upper half is more than the lower one's sign, or 0.)
+          from(h);
+          if (signs) {
+            from(l);
+            i64(63, 0);
+            op(W.I64ShrS);
+          } else i64(0, 0);
+          op(W.I64Ne);
+          overflowed();
+        } else none();
+        from(l);
         set(RAX, false);
         from(h);
         set(RDX, false);
@@ -3423,11 +3768,12 @@ export function generate(
             from(to[1]);
             setV(d + UPPER_HALF);
           } else {
-            getV(i.s);
-            setV(d);
-            getV(i.s + UPPER_HALF);
-            setV(d + UPPER_HALF);
+            move(i.s, d);
+            move(i.s + UPPER_HALF, d + UPPER_HALF);
           }
+        } else if (i.s !== MEM) {
+          move(i.s, d);
+          if (i.op === Op.VMov) clear(d);
         } else {
           operand({ ...i, size: 16 }, aligned)(0);
           setV(d);
@@ -3486,6 +3832,17 @@ export function generate(
         }
         return true;
       case Op.Sse: {
+        if (i.s === d && ITSELF[i.aux] !== undefined) {
+          same(ITSELF[i.aux]);
+          setV(d);
+          return true;
+        }
+        if (passesOn(i.aux)) {
+          room(1);
+          const [s] = sources(i, [0]);
+          holds(d, numeric(i.aux, source(d), s));
+          return true;
+        }
         const s = i.s === IMM ? null : operand(i);
         vectorOf(
           i.aux,
@@ -3512,11 +3869,13 @@ export function generate(
           flags = { at: "nowhere" };
           return true;
         }
-        for (const [v, to] of [
-          [() => getV(d), ax],
-          [() => s(0), bx],
-        ] as [Value, number][]) {
-          number(v, long);
+        for (const [x, v, to] of [
+          [d, () => getV(d), ax],
+          [i.s, () => s(0), bx],
+        ] as [number, Value, number][]) {
+          const r = held.get(x);
+          if (r !== undefined) lowest(r, long);
+          else number(v, long);
           if (!long) op(W.F64PromoteF32);
           c.set(to);
         }
@@ -3645,6 +4004,12 @@ export function generate(
     }
     return false;
   }
+  function move(x: number, to: number): void {
+    const r = held.get(x);
+    if (r !== undefined) return holds(to, r);
+    getV(x);
+    setV(to);
+  }
   /** 4 or 8 bytes of a vector to memory: the lower ones, or the upper half. */
   function half(i: Insn, x: number, n: number, long: boolean): void {
     // (As numbers, which are where they are already; nothing's done to their bits.)
@@ -3703,6 +4068,7 @@ export function generate(
       before = (live & ~writes(i)) | reads(i);
       if (n < b.insns.length - 1 || !ends(i)) emit(i);
     });
+    settle();
   }
   type State = Pick<About, "zero" | "bare" | "dirty" | "vdirty"> & {
     flags: Flags;
@@ -3849,7 +4215,7 @@ export function generate(
   /** Things are as all agreed they are where the block begins. */
   function begin(b: Block): void {
     ({ zero, bare, dirty, vdirty } = about.get(b)!);
-    flags = { at: "state" };
+    flags = { at: packs(b) ? "packed" : "state" };
   }
 
   /** What's known where each block begins, until they agree. */
@@ -3876,7 +4242,7 @@ export function generate(
       else if (i.op === Op.Jcc) condition(i.aux);
       else if (ends(i) && i.op !== Op.Jmp) finish(b);
       c.truncate(start);
-      plans.set(b, plan(log));
+      logs.set(b, log);
       // (The last time is when all's known.)
       Object.assign(t, { asks, sets, vasks, vsets });
       for (const at of b.next) {
@@ -3922,6 +4288,7 @@ export function generate(
         changed = true;
       }
     }
+    plan();
     for (const list of [performed, jumps, places, exits]) list.length = 0;
     measuring = false;
   }
@@ -3936,6 +4303,10 @@ export function generate(
     while (x !== null && x.order > a.order) x = x.dominator;
     return x === a;
   };
+  /** Whether a block is come to from that one alone, and made right after it: what's in locals there is still so. */
+  function follows(b: Block, t: Block): boolean {
+    return t.order > b.order && !merges(t) && !t.loop && t.root < 0;
+  }
   const loopAt = new Map<Block, Label>();
   const mergeAt = new Map<Block, Label>();
   let dispatch: Label = -1;
@@ -3946,9 +4317,9 @@ export function generate(
     const back = t.order <= b.order;
     const again = back && dominates(t, b);
     const jumps = t.root >= 0 && !again;
-    if (!back && !merges(t) && !t.loop && !jumps) return tree(t);
+    if (follows(b, t)) return tree(t);
     // It's reached from elsewhere too: things are as they are for all.
-    storeFlags(t.liveIn);
+    meet(t);
     if (back) {
       const s = state();
       begin(t);
@@ -3959,7 +4330,7 @@ export function generate(
       i32(0);
       op(W.I32LtS);
       c.seldom();
-      leave(to, 0);
+      leave(to, t.liveIn);
       c.close();
       resume(s);
     }
@@ -3986,8 +4357,7 @@ export function generate(
     if (b.loop) c.close();
   }
   function block(b: Block): void {
-    ({ seats, windows } = plans.get(b)!);
-    visited = 0;
+    visited = firsts.get(b)!;
     body(b);
     const { i } = b.insns[b.insns.length - 1];
     if (b.next.length === 0 || i.op === Op.Call || goesOut(i)) return finish(b);
@@ -4030,6 +4400,10 @@ export function generate(
   }
   i32(-1);
   c.set(flagKind);
+  if (packs(first)) {
+    loadFlags();
+    c.set(a4);
+  }
   const { needs, vneeds } = about.get(first)!;
   for (let r = 0; r < 16; r++) {
     if ((needs >> r) & 1) {

@@ -53,15 +53,9 @@ export function reads(i: Insn): number {
     case Op.Cmov:
       return conditionReads(i.aux);
     case Op.Shift:
-      // (A count of 0 leaves them.)
-      return i.s !== IMM || i.imm === 0
-        ? STATUS
-        : i.aux === Shift.Rcl || i.aux === Shift.Rcr
-          ? CF
-          : 0;
-    case Op.Shld:
-    case Op.Shrd:
-      return i.aux || i.imm === 0 ? STATUS : 0;
+      // (A count of 0 leaves them. That's not to read them: `writes` says that
+      // it writes none for sure, so those read after it are read before it.)
+      return i.aux === Shift.Rcl || i.aux === Shift.Rcr ? CF : 0;
     case Op.Loop:
       return i.aux < 2 ? ZF : 0;
     case Op.Pushf:

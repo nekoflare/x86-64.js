@@ -795,6 +795,7 @@ export function createTranslator(
       wanted,
       on.guest,
       on.fused,
+      on.relaxed,
     );
     const { performed, jumps, places } = made;
     const number = on.add(

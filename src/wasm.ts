@@ -146,6 +146,8 @@ export const enum V {
   I16x8Splat = 16,
   I32x4Splat = 17,
   I64x2Splat = 18,
+  F32x4Splat = 19,
+  F64x2Splat = 20,
   I8x16ExtractU = 22,
   I8x16Replace = 23,
   I16x8ExtractU = 25,
@@ -305,6 +307,12 @@ export const enum V {
   F32x4Nmadd = 0x106,
   F64x2Madd = 0x107,
   F64x2Nmadd = 0x108,
+  // And those that leave open what's done with an index from 16 to 127, or a
+  // mask whose lanes aren't all ones or all zeros.
+  RelaxedSwizzle = 0x100,
+  I8x16Laneselect = 0x109,
+  I32x4Laneselect = 0x10b,
+  I64x2Laneselect = 0x10c,
 }
 
 export const enum Type {

@@ -6,6 +6,11 @@
   caught what ends it.
 - With `backend: "webassembly"`, code is compiled after it ran 500 times
   instead of 3000, unless `threshold` says otherwise.
+- Faster with `backend: "webassembly"`: arithmetic of floats and doubles is
+  looked at for NaNs once for all that follows from it, pages are looked up
+  once for more accesses, and flags stay in locals where code meets.
+- Shifts by `cl` one after another, `mul` whose overflow is asked for and sums
+  with a carry round a loop are compiled whole; they called the interpreter.
 - `iretq`, with which Windows goes on after an exception.
 - `mov` between `rax` and an address of 64 bits, with which Windows' drivers
   read the time. `translate` is asked for pages in the upper half of memory

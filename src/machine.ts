@@ -77,6 +77,30 @@ function fuses(): boolean {
   }
 }
 
+/** Whether the engine has the relaxed shuffles and choices, which are the CPU's own instructions. */
+function relaxes(): boolean {
+  const c = createCode(1);
+  c.v128([0x03020100, 0x07060504, 0x0b0a0908, 0x0f0e0d0c]);
+  c.v128([0x8f8e8180, 0x03020100, 0x8f8e8180, 0x03020100]);
+  c.vector(V.RelaxedSwizzle);
+  c.v128([0, 0, 0, 0]);
+  c.v128([0, -1, 0, -1]);
+  c.vector(V.I8x16Laneselect);
+  c.v128([0, 0x03020100, 0, 0x03020100]);
+  c.vector(V.I32x4Eq);
+  c.vector(V.I8x16AllTrue);
+  try {
+    const memory = new (wasm()!.Memory)({ initial: 0 });
+    const run = instantiate(assemble({ shared: false }, [], REGION, c), {
+      guest: memory,
+      own: memory,
+    });
+    return run(0) === 1;
+  } catch {
+    return false;
+  }
+}
+
 /** Enters the region that begins at an address, and whichever come after it. */
 function driver(shared: boolean): Uint8Array {
   const c = createCode(1);
@@ -355,6 +379,7 @@ export function createMachine(
       return at;
     },
     condition: (cc) => (I.condition(cc) ? 1 : 0),
+    flags: () => I.flags(),
     sse: (op, d, s, imm) => sse.run[op](d, s, imm),
     whole: (op, d, v, s, imm) => sse.all[op](d, v, s, imm),
     fma: (d, v, s, how, long) => sse.fma(d, v, s, how, long !== 0),
@@ -378,6 +403,7 @@ export function createMachine(
   return {
     guest: { offset, shared },
     fused: fuses(),
+    relaxed: relaxes(),
     /** Enters what begins at an address, and goes on from there for as long as it can. */
     drive: instantiate(driver(shared), { guest, own, table }),
     /** Whether there's room for one more. */
