@@ -1044,15 +1044,29 @@ export function generate(
     there: Value,
     aside: Value,
   ): void {
-    from(u);
-    i32(0x80000000 | (size - 1));
-    op(W.I32And);
+    // (Vectors that needn't be aligned mostly aren't: those are looked at so at once.)
+    const any = size >= 16 && !aligned;
+    if (any) {
+      from(u);
+      i32(PAGE - size);
+      from(a.at);
+      i32(PAGE - 1);
+      op(W.I32And);
+      op(W.I32Sub);
+      op(W.I32Or);
+      i32(31);
+      op(W.I32ShrU);
+    } else {
+      from(u);
+      i32(0x80000000 | (size - 1));
+      op(W.I32And);
+    }
     if (a.all >= 0) {
       above(a);
       op(W.I32Or);
     }
     c.seldom(type);
-    if (aligned || size === 1) aside();
+    if (any || aligned || size === 1) aside();
     else {
       // (Below 0 if it's not there, or if there's less left of the page.)
       from(u);
