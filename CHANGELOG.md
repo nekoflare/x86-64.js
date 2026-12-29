@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Faster in Firefox: it never optimized the interpreter's main loop, as that
   caught what ends it.
