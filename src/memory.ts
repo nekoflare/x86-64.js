@@ -10,6 +10,8 @@ export const PAGE = 4096;
  */
 export const EDGE = 0x10000;
 export const LOW_PAGES = 1 << 20;
+/** What the maps have for a page that isn't known: it's below 0 with any offset in a page added, or put into it. */
+const ABSENT = -PAGE;
 
 export enum Access {
   Read = 1,
@@ -44,10 +46,10 @@ export function createMemory(
   const F64 = new Float64Array(buffer, byteOffset, byteLength / 8);
   const DV = new DataView(buffer, byteOffset, byteLength);
 
-  // Where pages are, or -1; and which of them aren't -1.
-  RM.fill(-1);
-  WM.fill(-1);
-  const XM = new Int32Array(LOW_PAGES).fill(-1);
+  // Where pages are, or `ABSENT`; and which of them aren't that.
+  RM.fill(ABSENT);
+  WM.fill(ABSENT);
+  const XM = new Int32Array(LOW_PAGES).fill(ABSENT);
   let known: number[] = [];
 
   /** Frames (pages of the buffer) with code that's known: writing one is heard of, once. */
@@ -55,7 +57,7 @@ export function createMemory(
   /** A frame is one of those from now on. */
   function watch(frame: number): void {
     code[frame] = 1;
-    for (const p of known) if (WM[p] >>> 12 === frame) WM[p] = -1;
+    for (const p of known) if (WM[p] >>> 12 === frame) WM[p] = ABSENT;
   }
   /** Whether what's written there would be heard of: whoever may be what's written over does that otherwise. */
   function watched(lo: number, size: number): boolean {
@@ -260,11 +262,11 @@ export function createMemory(
   /** The page at that number may be somewhere else now. */
   function forget(page: number): void {
     S[ERA]++;
-    if (page < LOW_PAGES) RM[page] = WM[page] = XM[page] = -1;
+    if (page < LOW_PAGES) RM[page] = WM[page] = XM[page] = ABSENT;
   }
   function forgetAll(): void {
     S[ERA]++;
-    for (const p of known) RM[p] = WM[p] = XM[p] = -1;
+    for (const p of known) RM[p] = WM[p] = XM[p] = ABSENT;
     known = [];
   }
 

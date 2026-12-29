@@ -359,7 +359,7 @@ export type Code = ReturnType<typeof createCode>;
 
 /** One function on its way: its instructions, and its locals after `params` parameters. */
 export function createCode(params: number) {
-  const out: number[] = [];
+  let out: number[] = [];
   const locals: Type[] = [];
   /** Locals for an instruction's own use, by type: how many are in use. */
   const spare = new Map<Type, { all: number[]; used: number }>();
@@ -387,7 +387,16 @@ export function createCode(params: number) {
   };
   const float = new DataView(new ArrayBuffer(8));
   return {
-    out,
+    /** What's been said since the last `cut`. */
+    get out(): number[] {
+      return out;
+    },
+    /** Gives that back, and begins anew: the pieces are put together by who assembles them. */
+    cut(): number[] {
+      const all = out;
+      out = [];
+      return all;
+    },
     rare,
     locals,
     local,
@@ -497,6 +506,8 @@ export function assemble(
   { locals, out: body, rare }: Pick<Code, "locals" | "out" | "rare">,
   /** The type of what's in the table, if it's used. */
   table: Signature | null = null,
+  /** What's before that body: `rare` counts from where all of it begins. */
+  before: number[][] = [],
 ): Uint8Array {
   const out: number[] = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
   const section = (id: number, f: (s: number[]) => void): void => {
@@ -586,14 +597,22 @@ export function assemble(
         s.push(1, 0);
       }
     });
-  section(10, (s) => {
-    for (const b of body) code.push(b);
-    code.push(W.End);
-    s.push(1);
-    unsigned(s, code.length);
-    for (const b of code) s.push(b);
-  });
-  return new Uint8Array(out);
+  // (The code is most of it: that's not copied by the byte.)
+  const parts = [code, ...before, body];
+  const length = parts.reduce((n, p) => n + p.length, 1);
+  const size: number[] = [1];
+  unsigned(size, length);
+  out.push(10);
+  unsigned(out, size.length + length);
+  parts.unshift(out, size);
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 1));
+  let at = 0;
+  for (const p of parts) {
+    all.set(p, at);
+    at += p.length;
+  }
+  all[at] = W.End;
+  return all;
 }
 
 // ---------------------------------------------------- JavaScript's side of it

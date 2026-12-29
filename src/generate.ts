@@ -478,6 +478,7 @@ export function generate(
   /** What's on the stack is a register's now: whether its upper half is known to be 0, and how much more it is than before, if that's known. */
   function set(r: number, small: boolean, by: number | null = null): void {
     const bit = 1 << r;
+    bytes &= ~bit;
     if (measuring) log.push({ is: "set", r, by });
     c.set(general[r]);
     used |= bit;
@@ -491,6 +492,8 @@ export function generate(
     size: number,
     small = false,
     by: number | null = null,
+    /** Whether it's 0 above its size already. */
+    clean = false,
   ): void {
     if (size === 8) return set(r, small, by);
     if (size === 4) {
@@ -499,8 +502,11 @@ export function generate(
     }
     const high = r >= HIGH && size === 1;
     const to = high ? r - HIGH : r;
-    i32(size === 2 ? 65535 : 255);
-    op(W.I32And);
+    if (!clean) {
+      i32(size === 2 ? 65535 : 255);
+      op(W.I32And);
+    }
+    if (size === 1 && !high) c.tee(byteOf(r));
     if (high) {
       i32(8);
       op(W.I32Shl);
@@ -511,11 +517,13 @@ export function generate(
     op(W.I64And);
     op(W.I64Or);
     set(to, ((zero >> to) & 1) !== 0);
+    if (size === 1 && !high) bytes |= 1 << r;
   }
   /** A register, as an operand of a size: clean above that, but of 4 bytes and more. */
   function register(r: number, size: number): void {
     if (size === 8) return get(r);
     const high = r >= HIGH && size === 1;
+    if (size === 1 && !high && (bytes >> r) & 1) return from(byteOf(r));
     get4(high ? r - HIGH : r);
     if (size === 4) return;
     if (high) {
@@ -525,6 +533,11 @@ export function generate(
     i32(size === 2 ? 65535 : 255);
     op(W.I32And);
   }
+
+  /** Registers whose lowest byte is in a local of its own, too: what's set as a byte is mostly read as one. */
+  let bytes = 0;
+  const lowest8: number[] = [];
+  const byteOf = (r: number): number => (lowest8[r] ??= c.local(I32));
 
   /** The local a vector's half is in: a register's number, or that and `UPPER_HALF`. */
   const slot = (x: number): number => (vectors[x] ??= c.local(V128));
@@ -872,6 +885,7 @@ export function generate(
         }
       sets = -1;
       zero = 0;
+      bytes = 0;
     }
     const which = changesVectors(insn);
     for (const x of vectors.keys()) {
@@ -1010,7 +1024,8 @@ export function generate(
     from(a.at);
     i32(PAGE - 1);
     op(W.I32And);
-    op(W.I32Or);
+    // (V8 would load it twice for an `or`.)
+    op(W.I32Add);
     return keep(I32);
   }
   /**
@@ -1102,7 +1117,7 @@ export function generate(
     type Open = { group: Group; moved: number; way: Way };
     let n = 0;
     let all: Group[] = [];
-    const walk = (b: Block, open: Map<string, Open>): void => {
+    const walk = (b: Block, open: Map<number, Open>): void => {
       firsts.set(b, n);
       /** Those that began in this block: what was only read before it isn't to be written because of it. */
       const own = new Set<Group>();
@@ -1126,8 +1141,8 @@ export function generate(
         // (What's as far from the program always is on the same page always.)
         const key =
           base === RIP
-            ? `${RIP}:${e.disp >> 12}`
-            : `${base}:${index}:${index < 0 ? 0 : scale}`;
+            ? 65536 + (e.disp >> 12)
+            : -1 - (base + 1 + 32 * (index + 1 + 32 * (index < 0 ? 0 : scale)));
         if (base === RIP && (e.disp & (PAGE - 1)) + e.size > PAGE) continue;
         let o = open.get(key);
         if (o !== undefined) {
@@ -1161,11 +1176,16 @@ export function generate(
         g.write ||= e.write;
         g.members.push({ n: k, at });
       }
-      for (const at of new Set(b.next)) {
-        const t = blocks.get(at);
-        if (t === undefined || !follows(b, t)) continue;
-        walk(t, new Map([...open].map(([key, o]) => [key, { ...o }])));
-      }
+      const after = [...new Set(b.next)]
+        .map((at) => blocks.get(at))
+        .filter((t) => t !== undefined && follows(b, t)) as Block[];
+      after.forEach((t, k) => {
+        // (The last may have them as they are.)
+        if (k === after.length - 1) return walk(t, open);
+        const copy = new Map<number, Open>();
+        for (const [key, o] of open) copy.set(key, { ...o });
+        walk(t, copy);
+      });
     };
     const locals: number[] = [];
     for (const b of order) {
@@ -1206,36 +1226,49 @@ export function generate(
     if (seat === undefined || seat.window.first !== n) return seat;
     const w = seat.window;
     const first = found({ ...a, at: -1, all: -1, disp: a.disp - seat.at });
+    lookUp(w, first);
+    c.set(w.local);
+    return seat;
+  }
+  /** Where a window is, if it begins at an address: below 0 if it's not all to be reached so. */
+  function lookUp(w: Window, first: Address): void {
     from(locate(w.write ? Own.Write : Own.Read, first));
-    // (Below 0, too, if there's less left of the page, or it isn't aligned, or it's above.)
-    i32(PAGE - w.size);
-    from(first.at);
-    i32(PAGE - 1);
-    op(W.I32And);
-    op(W.I32Sub);
+    // (What's aligned to 16 bytes and within them is on one page.)
+    const crosses = w.aligned < 0 || ((16 - w.aligned) & 15) + w.size > 16;
+    if (crosses) {
+      i32(PAGE - w.size);
+      from(first.at);
+      i32(PAGE - 1);
+      op(W.I32And);
+      op(W.I32Sub);
+    }
     if (w.aligned >= 0) {
       i32(0);
       from(first.at);
-      i32(w.aligned);
-      op(W.I32Add);
+      if (w.aligned > 0) {
+        i32(w.aligned);
+        op(W.I32Add);
+      }
       i32(15);
       op(W.I32And);
       op(W.I32Sub);
-      op(W.I32Or);
+      if (crosses) op(W.I32Or);
     }
-    if (first.all >= 0) {
-      i32(0);
-      above(first);
-      i32(0);
-      op(W.I32Ne);
-      op(W.I32Sub);
-      op(W.I32Or);
-    }
-    i32(0x80000000);
-    op(W.I32And);
+    // (One of them is below 0: all bits, then.)
+    i32(31);
+    op(W.I32ShrS);
     op(W.I32Or);
-    c.set(w.local);
-    return seat;
+    if (first.all < 0) return;
+    // (0 less anything of 32 bits but 0: all of its upper half.)
+    i64(0, 0);
+    from(first.all);
+    i64(32, 0);
+    op(W.I64ShrU);
+    op(W.I64Sub);
+    i64(32, 0);
+    op(W.I64ShrU);
+    op(W.I32WrapI64);
+    op(W.I32Or);
   }
   /** Whether what's near each other isn't where it was looked up, on the stack. */
   function lost(w: Window): void {
@@ -1421,13 +1454,17 @@ export function generate(
     from(t);
   }
   /** Flags came of a result alone, which is on the stack and stays there. */
-  function logic(size: number): void {
+  function logic(size: number, clean = false): void {
     if (live === 0) flags = { at: "nowhere" };
     else {
+      if (clean) size = plain(size);
       note(size, r8, r4);
       flags = { at: "came", kind: Kind.Logic, size, plain: true, late: false };
     }
   }
+  /** Of narrow operands that are 0 above their size, ZF and CF are those of 4 bytes. */
+  const plain = (size: number): number =>
+    size < 4 && (live & ~(ZF | CF)) === 0 ? 4 : size;
   /** What's on the stack is them, packed. */
   function pack(): void {
     c.set(a4);
@@ -1760,7 +1797,7 @@ export function generate(
       if (how === Alu.And) pick(W.I64And, W.I32And);
       else if (how === Alu.Or) pick(W.I64Or, W.I32Or);
       else pick(W.I64Xor, W.I32Xor);
-      return logic(size);
+      return logic(size, true);
     }
     let carry = -1;
     if (how === Alu.Adc || how === Alu.Sbb) {
@@ -1799,6 +1836,7 @@ export function generate(
       flags = { at: "nowhere" };
       return;
     }
+    size = plain(size);
     const [x, y] = size === 8 ? [a8, b8] : [a4, b4];
     const one = (v: Value, to: number): void => {
       v();
@@ -3244,7 +3282,7 @@ export function generate(
           b();
           pick(W.I64And, W.I32And);
         }
-        logic(size);
+        logic(size, true);
         op(W.Drop);
         return true;
       }
@@ -3253,7 +3291,7 @@ export function generate(
         if (i.d === MEM) put(memory(i), size, v);
         else {
           v();
-          setSized(i.d, size, i.s !== MEM && small(i, i.s, size));
+          setSized(i.d, size, i.s !== MEM && small(i, i.s, size), null, true);
         }
         return true;
       }
@@ -3272,8 +3310,10 @@ export function generate(
         return true;
       case Op.Movzx: {
         value(i, i.s, i.aux)();
+        if (i.aux === 1) c.tee(byteOf(i.d));
         if (long) op(W.I64ExtendI32U);
-        setSized(i.d, size, true);
+        setSized(i.d, size, true, null, true);
+        if (i.aux === 1) bytes |= 1 << i.d;
         return true;
       }
       case Op.Movsx: {
@@ -3712,7 +3752,7 @@ export function generate(
         if (i.d === MEM) put(memory(i), 1, () => from(t));
         else {
           from(t);
-          setSized(i.d, 1);
+          setSized(i.d, 1, false, null, true);
         }
         return true;
       }
@@ -4072,10 +4112,11 @@ export function generate(
   }
   type State = Pick<About, "zero" | "bare" | "dirty" | "vdirty"> & {
     flags: Flags;
+    bytes: number;
   };
-  const state = (): State => ({ zero, bare, dirty, vdirty, flags });
+  const state = (): State => ({ zero, bare, dirty, vdirty, flags, bytes });
   const resume = (s: State): void => {
-    ({ zero, bare, dirty, vdirty, flags } = s);
+    ({ zero, bare, dirty, vdirty, flags, bytes } = s);
   };
 
   /** Control goes to the address in `target`: one that's in the region, or not. */
@@ -4215,6 +4256,7 @@ export function generate(
   /** Things are as all agreed they are where the block begins. */
   function begin(b: Block): void {
     ({ zero, bare, dirty, vdirty } = about.get(b)!);
+    bytes = 0;
     flags = { at: packs(b) ? "packed" : "state" };
   }
 
@@ -4390,9 +4432,8 @@ export function generate(
     c.close();
   } else tree(first);
   op(W.Unreachable);
-  const middle = c.out.slice();
-  const rare = c.rare.slice();
-  c.truncate(0);
+  const middle = c.cut();
+  const rare = c.rare.splice(0);
 
   if (loops) {
     i32(LAP);
@@ -4419,8 +4460,8 @@ export function generate(
   // Each end is what's after the block that's left for it; the first is the innermost.
   const all = c.open(W.Block);
   for (let n = 0; n < exits.length; n++) c.open(W.Block);
-  for (const at of rare) c.rare.push(c.out.length + at);
-  for (const b of middle) c.out.push(b);
+  const head = c.cut();
+  for (const at of rare) c.rare.push(head.length + at);
   for (const e of exits) {
     c.close();
     deliver(e.dirty, e.vdirty);
@@ -4460,7 +4501,7 @@ export function generate(
   from(place);
 
   return {
-    bytes: assemble(guest, imports, REGION, c),
+    bytes: assemble(guest, imports, REGION, c, null, [head, middle]),
     imports: imports.map((i) => i.name),
     performed: performed.slice(),
     jumps: jumps.slice(),
