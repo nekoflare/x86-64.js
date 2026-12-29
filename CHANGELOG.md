@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- Faster with `backend: "webassembly"`: small loops that go on through memory
+  look up the pages they're on all at once, and again only when one of them
+  is another. Plain loops through arrays take about 30% less time.
+
 ## 0.3.0
 
 - Faster in Firefox: it never optimized the interpreter's main loop, as that
