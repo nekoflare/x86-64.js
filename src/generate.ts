@@ -98,6 +98,10 @@ const { None, I32, I64, F64, V128 } = {
  * at once: the more, the more often that's not all on one page.
  */
 const SPAN = 512;
+/** How far a register may go each time round a loop for what's by way of it to be a `Stream`. */
+const STRIDE = 512;
+/** How many instructions a loop with streams may have for each time it would look something up: in longer ones that's little of the work. */
+const SPARSE = 32;
 
 /** The functions there are for it: see machine.ts. */
 const IMPORTS: { [name: string]: Signature } = {
@@ -215,6 +219,34 @@ type Window = {
   /** The first access and the last, by their numbers in the block. */
   first: number;
   last: number;
+  /** What says where it is, if that needn't be looked up. */
+  stream: Stream | undefined;
+};
+/**
+ * Accesses in a loop by way of registers that go on by the same each time
+ * round, or stay as they are: how often it can go round until one of them is on
+ * another page is known where it begins. They're looked up there, all at once,
+ * and again when it has gone round that often: until then where something is is
+ * its address and `delta`. If it isn't there, that comes to less than 0.
+ */
+type Stream = {
+  delta: number;
+  way: Way;
+  write: boolean;
+  /** Where the first byte is and where the last one ends, from what the registers are where the loop begins, the first time. */
+  from: number;
+  to: number;
+  /** How much more and how much less that may be each time round. */
+  up: number;
+  down: number;
+  /** Where something is that has to be aligned to 16 bytes; or -1. */
+  aligned: number;
+};
+/** A loop with some of them. */
+type Round = {
+  streams: Stream[];
+  /** The least fuel it takes to go round. */
+  cost: number;
 };
 /** An access that's in one, and where. */
 type Seat = { window: Window; at: number };
@@ -410,7 +442,9 @@ export function generate(
   const target = c.local(I64);
   const place = c.local(I32);
   const flagKind = c.local(I32);
+  // (What a loop with streams has until those are looked up again; the rest of it.)
   const fuel = c.local(I32);
+  const reserve = c.local(I32);
   const root = c.local(I32);
   const far = c.local(I64);
   // Flags' operands and result, of 8 bytes and of less; those that are packed
@@ -1103,6 +1137,9 @@ export function generate(
         i32(-1);
         c.set(w.local);
       }
+    if (round === undefined) return;
+    for (const s of round.streams) absent(s);
+    soon();
   }
 
   // Accesses that are near each other.
@@ -1115,6 +1152,255 @@ export function generate(
   const windows: Window[] = [];
   const firsts = new Map<Block, number>();
   let visited = 0;
+  /** The loops with streams, by the block they begin with; what each block is in; and what this one is. */
+  const rounds = new Map<Block, Round>();
+  const within = new Map<Block, Round>();
+  let round: Round | undefined;
+  /** What it takes to go back from a block to where a loop begins. */
+  const costOf = (b: Block): number => b.insns.length + 4;
+  /** (Loops with calls or a jump table in them are mostly left again before they've gone round often.) */
+  const calls = (i: Insn): boolean => i.op === Op.Call || goesOut(i);
+  /** Finds loops that have no other in them, and that only the compiled code has a part in. */
+  function circle(): Map<Block, Set<Block>> {
+    const found = new Map<Block, Set<Block>>();
+    for (const h of order) {
+      if (!h.loop) continue;
+      const back = h.preds.filter((p) => p.order >= h.order);
+      if (!back.every((p) => dominates(h, p))) continue;
+      const all = new Set([h]);
+      const pending = back.slice();
+      for (let b = pending.pop(); b !== undefined; b = pending.pop()) {
+        if (all.has(b)) continue;
+        all.add(b);
+        pending.push(...b.preds);
+      }
+      let plain = true;
+      for (const b of all)
+        if (
+          (b !== h && (b.loop || b.root >= 0)) ||
+          calls(b.insns[b.insns.length - 1].i) ||
+          logs.get(b)!.some((e) => e.is === "set" && e.r < 0)
+        )
+          plain = false;
+      if (!plain) continue;
+      for (const b of all) found.set(b, all);
+      const cost = Math.min(...back.map(costOf));
+      const r = { streams: [], cost };
+      rounds.set(h, r);
+      for (const b of all) within.set(b, r);
+    }
+    return found;
+  }
+  /** The stream some accesses are of, by way of the same registers, the first one being a block's event of that number. */
+  function streamOf(
+    all: Set<Block>,
+    b: Block,
+    event: number,
+    way: Way,
+    g: { from: number; to: number; write: boolean; aligned: number },
+  ): Stream | undefined {
+    if (way.base === RIP) return undefined;
+    let [up, down, above, below] = [0, 0, 0, 0];
+    for (const x of all)
+      for (const [n, e] of logs.get(x)!.entries()) {
+        if (e.is !== "set") continue;
+        const times =
+          (way.base === e.r ? 1 : 0) + (way.index === e.r ? 1 << way.scale : 0);
+        if (times === 0) continue;
+        if (e.by === null) return undefined;
+        const by = times * e.by;
+        if (by > 0) up += by;
+        else down -= by;
+        // (Whether it's been there before: each block is once in a round at the most.)
+        if (x.order > b.order || (x === b && n > event)) continue;
+        if (by > 0) above += by;
+        else below -= by;
+      }
+    if (up + down > STRIDE) return undefined;
+    const aligned = g.aligned < 0 ? -1 : g.aligned & 15;
+    // (It has to be the same each time.)
+    if (aligned >= 0 && ((up | down | above | below) & 15) !== 0)
+      return undefined;
+    const from = g.from - below;
+    const to = g.to + above;
+    const { streams } = within.get(b)!;
+    for (const s of streams) {
+      const { base, index, scale } = s.way;
+      if (base !== way.base || index !== way.index || scale !== way.scale)
+        continue;
+      if (s.write !== g.write) continue;
+      if (Math.max(s.to, to) - Math.min(s.from, from) > SPAN) continue;
+      if (s.aligned >= 0 && aligned >= 0 && s.aligned !== aligned) continue;
+      s.from = Math.min(s.from, from);
+      s.to = Math.max(s.to, to);
+      if (aligned >= 0) s.aligned = aligned;
+      return s;
+    }
+    const s: Stream = {
+      delta: c.local(I32),
+      way,
+      write: g.write,
+      from,
+      to,
+      up,
+      down,
+      aligned,
+    };
+    streams.push(s);
+    return s;
+  }
+  /** What registers come to, as an address's lower half. */
+  function low({ base, index, scale }: Way): void {
+    if (base >= 0) get4(base);
+    if (index < 0) return;
+    get4(index);
+    if (scale > 0) {
+      i32(scale);
+      op(W.I32Shl);
+    }
+    if (base >= 0) op(W.I32Add);
+  }
+  /** Wherever it goes until it's looked up again, it isn't there. */
+  function absent(s: Stream): void {
+    i32(0xc0000000 | 0);
+    low(s.way);
+    op(W.I32Sub);
+    c.set(s.delta);
+  }
+  /** All the fuel there is, on the stack. */
+  function total(): void {
+    from(fuel);
+    from(reserve);
+    op(W.I32Add);
+  }
+  /** Streams are looked up where their loop begins next. */
+  function soon(): void {
+    total();
+    i32(1);
+    op(W.I32Add);
+    c.set(reserve);
+    i32(-1);
+    c.set(fuel);
+  }
+  /** Whether fuel is less than 0, on the stack. */
+  function empty(): void {
+    from(fuel);
+    i32(0);
+    op(W.I32LtS);
+  }
+  /** Leaves the region for an address, if there's no fuel in reserve either; else all of it is in `fuel`. */
+  function refuel(to: number, wanted: number): void {
+    total();
+    c.set(fuel);
+    i32(0);
+    c.set(reserve);
+    empty();
+    c.seldom();
+    leave(to, wanted);
+    c.close();
+  }
+  /** Where a loop with streams begins: looks them up, if it's time. */
+  function renew(b: Block, r: Round): void {
+    empty();
+    c.seldom();
+    refuel(b.start, b.liveIn);
+    // How often it can go round.
+    const times = temp(I32);
+    i32(LAP);
+    c.set(times);
+    for (const s of r.streams) {
+      const all = temp(I64);
+      const at = temp(I32);
+      const u = temp(I32);
+      const { up, down } = s;
+      const size = s.to - s.from;
+      indexed(s.way, s.from);
+      c.tee(all);
+      op(W.I32WrapI64);
+      c.set(at);
+      // How much is left of the page, before and after.
+      for (const [far, left] of [
+        [
+          up,
+          (): void => {
+            i32(PAGE - size);
+            from(at);
+            i32(PAGE - 1);
+            op(W.I32And);
+            op(W.I32Sub);
+          },
+        ],
+        [
+          down,
+          (): void => {
+            from(at);
+            i32(PAGE - 1);
+            op(W.I32And);
+          },
+        ],
+      ] as const) {
+        if (far === 0) continue;
+        const n = temp(I32);
+        left();
+        // (By a power of two that's no less: that's a shift.)
+        i32(32 - Math.clz32(far - 1));
+        op(W.I32ShrS);
+        c.tee(n);
+        from(times);
+        from(n);
+        from(times);
+        op(W.I32LtS);
+        op(W.Select);
+        c.set(times);
+      }
+      const { base, index, scale } = s.way;
+      const w: Window = {
+        local: -1,
+        size,
+        write: s.write,
+        aligned: s.aligned < 0 ? -1 : (s.aligned - s.from) & 15,
+        first: 0,
+        last: 0,
+        stream: undefined,
+      };
+      search(w, { at, all, way: { base, index, scale }, disp: s.from });
+      c.tee(u);
+      i32(0);
+      op(W.I32LtS);
+      c.open(W.If);
+      absent(s);
+      c.otherwise();
+      from(u);
+      from(at);
+      op(W.I32Sub);
+      c.set(s.delta);
+      c.close();
+    }
+    // (If there's no room for one of them, it's looked up again the next time.)
+    from(times);
+    i32(0);
+    from(times);
+    i32(0);
+    op(W.I32GtS);
+    op(W.Select);
+    i32(r.cost);
+    op(W.I32Mul);
+    const m = temp(I32);
+    c.tee(m);
+    from(fuel);
+    from(m);
+    from(fuel);
+    op(W.I32LtS);
+    op(W.Select);
+    c.set(m);
+    from(fuel);
+    from(m);
+    op(W.I32Sub);
+    c.set(reserve);
+    from(m);
+    c.set(fuel);
+    c.close();
+  }
   /**
    * Finds which accesses are near each other: in a block, and in those that are
    * only come to from it, which its locals are still so for.
@@ -1127,7 +1413,12 @@ export function generate(
       write: boolean;
       aligned: number;
       members: { n: number; at: number }[];
+      /** Whose it is, as which event, by which way. */
+      block: Block;
+      event: number;
+      way: Way;
     };
+    const circles = circle();
     /** One of those on the way to a block: how much more the registers are there than they were at first. */
     type Open = { group: Group; moved: number; way: Way };
     let n = 0;
@@ -1136,7 +1427,7 @@ export function generate(
       firsts.set(b, n);
       /** Those that began in this block: what was only read before it isn't to be written because of it. */
       const own = new Set<Group>();
-      for (const e of logs.get(b)!) {
+      for (const [event, e] of logs.get(b)!.entries()) {
         if (e.is === "set") {
           if (e.r < 0) open.clear();
           else if (open.size > 0)
@@ -1178,6 +1469,9 @@ export function generate(
             write: false,
             aligned: -1,
             members: [],
+            block: b,
+            event,
+            way: e.way,
           };
           all.push(group);
           own.add(group);
@@ -1209,7 +1503,9 @@ export function generate(
       walk(b, new Map());
       let used = 0;
       for (const g of all) {
-        if (g.members.length < 2) continue;
+        const loop = circles.get(g.block);
+        const stream = loop && streamOf(loop, g.block, g.event, g.way, g);
+        if (g.members.length < 2 && stream === undefined) continue;
         const window: Window = {
           local: (locals[used++] ??= c.local(I32)),
           size: g.to - g.from,
@@ -1217,12 +1513,26 @@ export function generate(
           aligned: g.aligned < 0 ? -1 : (g.aligned - g.from) & 15,
           first: g.members[0].n,
           last: g.members[g.members.length - 1].n,
+          stream,
         };
         windows.push(window);
         for (const { n, at } of g.members)
           seats[n] = { window, at: at - g.from };
       }
     }
+    for (const [h, r] of rounds) {
+      const theirs = windows.filter(
+        (w) => w.stream !== undefined && r.streams.includes(w.stream),
+      );
+      let length = 0;
+      for (const [b, x] of within) if (x === r) length += b.insns.length;
+      if (length > SPARSE * theirs.length) {
+        for (const w of theirs) w.stream = undefined;
+        r.streams.length = 0;
+      }
+      if (r.streams.length === 0) rounds.delete(h);
+    }
+    for (const [b, r] of within) if (r.streams.length === 0) within.delete(b);
   }
   /** An access is about to be: its place among those near it, if there are any, all of which are looked up at the first. */
   function visit(
@@ -1240,13 +1550,25 @@ export function generate(
     const seat = seats[n];
     if (seat === undefined || seat.window.first !== n) return seat;
     const w = seat.window;
+    if (w.stream !== undefined) {
+      low(w.stream.way);
+      from(w.stream.delta);
+      op(W.I32Add);
+      const by = a.disp - seat.at;
+      if (by !== 0) {
+        i32(by);
+        op(W.I32Add);
+      }
+      c.set(w.local);
+      return seat;
+    }
     const first = found({ ...a, at: -1, all: -1, disp: a.disp - seat.at });
-    lookUp(w, first);
+    search(w, first);
     c.set(w.local);
     return seat;
   }
   /** Where a window is, if it begins at an address: below 0 if it's not all to be reached so. */
-  function lookUp(w: Window, first: Address): void {
+  function search(w: Window, first: Address): void {
     from(locate(w.write ? Own.Write : Own.Read, first));
     // (What's aligned to 16 bytes and within them is on one page.)
     const crosses = w.aligned < 0 || ((16 - w.aligned) & 15) + w.size > 16;
@@ -4392,14 +4714,16 @@ export function generate(
       const s = state();
       begin(t);
       from(fuel);
-      i32(b.insns.length + 4);
+      i32(costOf(b));
       op(W.I32Sub);
-      c.tee(fuel);
-      i32(0);
-      op(W.I32LtS);
-      c.seldom();
-      leave(to, t.liveIn);
-      c.close();
+      c.set(fuel);
+      if (!again || !rounds.has(t)) {
+        empty();
+        c.seldom();
+        if (rounds.size > 0) refuel(to, t.liveIn);
+        else leave(to, t.liveIn);
+        c.close();
+      }
       resume(s);
     }
     if (jumps) {
@@ -4414,9 +4738,12 @@ export function generate(
     const later = b.children.filter(merges).sort((x, y) => y.order - x.order);
     // (What isn't reached from one place only begins as all agreed.)
     const met = b.loop || merges(b) || b.root >= 0;
+    const r = rounds.get(b);
+    if (r !== undefined) soon();
     if (b.loop) loopAt.set(b, c.open(W.Loop));
     for (const m of later) mergeAt.set(m, c.open(W.Block));
     if (met) begin(b);
+    if (r !== undefined) renew(b, r);
     block(b);
     for (const m of later.reverse()) {
       c.close();
@@ -4426,6 +4753,7 @@ export function generate(
   }
   function block(b: Block): void {
     visited = firsts.get(b)!;
+    round = within.get(b);
     body(b);
     const { i } = b.insns[b.insns.length - 1];
     if (b.next.length === 0 || i.op === Op.Call || goesOut(i)) return finish(b);
@@ -4499,7 +4827,7 @@ export function generate(
   if (loops)
     store(W.I32Store, FUEL, () => {
       load(W.I32Load, FUEL);
-      from(fuel);
+      total();
       op(W.I32Add);
       i32(LAP);
       op(W.I32Sub);
