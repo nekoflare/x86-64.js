@@ -165,7 +165,7 @@ function numbers(r) {
       : // [rbx + 16 * n]: aligned
         [0x43 | (reg << 3), 16 * r.below(4)];
   for (let n = 3 + r.below(12); n > 0; n--) {
-    const kind = r.below(12);
+    const kind = r.below(13) || 10;
     const prefix = r.pick([[], [0x66], [0xf3], [0xf2]]);
     if (kind < 8) {
       const op = r.pick([0x58, 0x59, 0x5c, 0x5e, 0x51, 0x58, 0x59]);
@@ -201,7 +201,13 @@ function numbers(r) {
       // movups [rbx + 64 + n], x; or xorps, unpcklps
       if (r.below(2))
         add("movups", 0x0f, 0x11, 0x43 | (x() << 3), 64 + r.below(32));
-      else add("words", 0x0f, r.pick([0x57, 0x14]), 0xc0 | (x() << 3) | x());
+      else {
+        // xorps, unpcklps, unpcklpd, unpckhpd; shufps and shufpd
+        const how = r.pick([[], [0x66]]);
+        const op = r.pick([0x57, 0x14, 0x14, 0x15, 0xc6, 0xc6]);
+        const last = op === 0xc6 ? [r.below(256)] : [];
+        add("words", ...how, 0x0f, op, 0xc0 | (x() << 3) | x(), ...last);
+      }
     else {
       add("ucomisd", 0x66, 0x0f, 0x2e, 0xc0 | (x() << 3) | x());
       add("setcc", 0x0f, 0x90 | r.pick([2, 3, 4, 5, 6, 7, 10, 11]), 0xc0);

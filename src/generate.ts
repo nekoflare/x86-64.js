@@ -847,6 +847,7 @@ export function generate(
   const often = (i: Insn): boolean => i.strays >= SOME;
   /** The region is left at the instruction, for the interpreter. */
   function giveUp(): void {
+    if (measuring) return;
     if (unseen.length > 0) look();
     let n = places.length;
     if (n > 0 && places[n - 1].i === insn) n--;
@@ -1124,7 +1125,7 @@ export function generate(
       for (const e of logs.get(b)!) {
         if (e.is === "set") {
           if (e.r < 0) open.clear();
-          else
+          else if (open.size > 0)
             for (const [key, o] of open) {
               const { base, index, scale } = o.way;
               const times =
@@ -1306,6 +1307,12 @@ export function generate(
       return proven(a);
     }
     a = found(a);
+    if (measuring) {
+      // (What it reads and sets is the same on any way.)
+      const { at } = a;
+      how(GUEST, guest.offset, () => from(at));
+      return proven(a);
+    }
     const u = locate(Own.Read, a);
     access(
       u,
@@ -1352,6 +1359,11 @@ export function generate(
       return proven(a);
     }
     a = found(a);
+    if (measuring) {
+      const { at } = a;
+      how(GUEST, guest.offset, () => from(at));
+      return proven(a);
+    }
     const u = locate(Own.Write, a);
     access(
       u,
@@ -1402,7 +1414,7 @@ export function generate(
     } else {
       a = found(a);
       at = locate(Own.Write, a);
-      access(at, a, size, false, None, () => {}, reach);
+      if (!measuring) access(at, a, size, false, None, () => {}, reach);
     }
     proven(a);
     const w = [W.I32Load8U, W.I32Load16U, W.I32Load, W.I64Load][
