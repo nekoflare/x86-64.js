@@ -72,7 +72,20 @@ export const Z16 = 96;
 export const ZTEMP = 160;
 /** Its masks, k0-k7: two words each. */
 export const KREG = XMM + 4 * 176;
-export const WORDS = KREG + 16;
+/**
+ * APX's r16-r31, as the first 16 are; and one no program names, which its
+ * forms with a destination of their own are done in. (rip has been after r15
+ * for whoever has `registers`, so they're elsewhere.)
+ */
+export const EGPR = KREG + 16;
+export const GTEMP = 32;
+/** AMX's TILECFG, as LDTILECFG has it (all 0: there is none), and its tiles, 16 rows of 16 words each. */
+export const TILECFG = (EGPR + 34 + 15) & ~15;
+export const TILES = TILECFG + 16;
+export const WORDS = TILES + 8 * 256;
+/** Where a general register's lower half is. */
+export const wordOf = (r: number): number =>
+  r < 16 ? 2 * r : EGPR - 32 + 2 * r;
 
 /** Kinds of FLAG_KIND: those, with the operands' size (0-3: 1-8 bytes) above them. */
 export const enum Kind {

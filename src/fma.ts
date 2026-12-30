@@ -14,7 +14,7 @@ const B = new BigUint64Array(D.buffer);
 const SPLIT = 134217729;
 
 /** The sum of two doubles, its last bit telling whether there was more to it. */
-function odd(x: number, y: number): number {
+export function odd(x: number, y: number): number {
   const s = x + y;
   const t = s - x;
   const e = x - (s - t) + (y - t);

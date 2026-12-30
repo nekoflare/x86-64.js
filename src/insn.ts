@@ -179,6 +179,20 @@ export const enum Op {
   /** `aux`: compacted. */
   Xsave,
   Xrstor,
+
+  // APX's.
+  /** A comparison, or a test (`v`: 1), if a condition (`aux`) is so; or else flags are `rep`. */
+  Ccmp,
+  /** d = s if a condition is so; or else 0, or `v` if that's a register. What isn't so doesn't touch memory. */
+  Cfcmov,
+  /** Two registers of 8 bytes: v, then s; to v, then d. */
+  Push2,
+  Pop2,
+  /** To an address: imm and immHi. */
+  JmpAbs,
+
+  /** AMX's: `aux` says which. */
+  Amx,
   Count,
 }
 
@@ -204,13 +218,21 @@ export const enum Shift {
   Sar,
 }
 
-/** Operands: 0-15 are registers, 16-19 AH, CH, DH and BH. */
-export const HIGH = 16;
-export const MEM = 32;
-export const IMM = 33;
+/** Operands: 0-31 are registers, 33-36 AH, CH, DH and BH (and 32 is state.ts's GTEMP). (The others are no vector's half's number either: see state.ts.) */
+export const HIGH = 33;
+export const MEM = 240;
+export const IMM = 241;
 
 /** `base` when it's the next instruction's address. */
-export const RIP = 16;
+export const RIP = 242;
+
+/** What APX adds to instructions there are without it. */
+export type Apx = {
+  /** The register the result goes to, all of it, the rest of its 8 bytes being 0: `d` is a source alone then. -1 if there's none. */
+  readonly to: number;
+  /** Flags stay as they are. */
+  readonly quiet: boolean;
+};
 
 export type Insn = {
   // What the interpreter asks of every one comes first, so that it's together
@@ -268,6 +290,8 @@ export type Insn = {
   strays: number;
   /** Where a jump or a call through a register or memory went, as seen from itself. */
   targets: number[] | null;
+  /** What APX adds to it. */
+  apx: Apx | null;
   /** What EVEX says of it, if it's one of those (registers are 0-31 then). */
   evex: Evex | null;
   /** What a shuffle's second operand was, a word each, as long as that's always the same; empty if it isn't. */

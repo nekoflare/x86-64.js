@@ -1,7 +1,8 @@
 // Bytes to instructions: 64-bit mode, x86-64-v3 (SSE4.2, AVX2, FMA, F16C,
 // BMI2 and what else goes with those), and EVEX's of x86-64-v4 (AVX-512: F, VL,
-// BW, DQ, CD), which evex.ts has a table of. What isn't there decodes to
+// BW, DQ, CD), which evex.ts has a table of, and APX's. What isn't there decodes to
 // Op.Invalid, which is #UD.
+import { Tile } from "./amx.js";
 import { Mask, bytesOf, formOf } from "./evex.js";
 import { Alu, HIGH, IMM, MEM, Op, RIP, Shift } from "./insn.js";
 import type { Insn } from "./insn.js";
@@ -18,6 +19,8 @@ const unset = (): void => {
 let b: Uint8Array;
 let p = 0;
 let rex = 0;
+/** APX's bits, which registers have a fifth of: 4 of reg's, 2 of the index's, 1 of rm's (as REX has the fourth). */
+let more = 0;
 
 const byte = (): number => b[p++];
 const sbyte = (): number => (b[p++] << 24) >> 24;
@@ -46,28 +49,36 @@ function modrm(i: Insn): void {
   if (mod === 3) return;
   if (rm === 4) {
     const sib = byte();
-    const index = ((sib >> 3) & 7) | ((rex & 2) << 2);
+    const index = ((sib >> 3) & 7) | ((rex & 2) << 2) | ((more & 2) << 3);
     i.scale = sib >> 6;
     element = index;
     i.index = index === 4 ? -1 : index;
     const base = sib & 7;
     if (base === 5 && mod === 0) i.disp = dword();
-    else i.base = base | ((rex & 1) << 3);
+    else i.base = base | ((rex & 1) << 3) | ((more & 1) << 4);
   } else if (rm === 5 && mod === 0) {
     i.base = RIP;
     i.disp = dword();
-  } else i.base = rm | ((rex & 1) << 3);
+  } else i.base = rm | ((rex & 1) << 3) | ((more & 1) << 4);
   if (mod === 1) i.disp = sbyte();
   else if (mod === 2) i.disp = dword();
 }
 /** A general register's number, as a byte's one of `size`. */
-const general = (field: number, extended: number, size: number): number =>
+const general = (
+  field: number,
+  extended: number,
+  further: number,
+  size: number,
+): number =>
   size === 1 && rex === 0 && field >= 4
     ? HIGH + field - 4
-    : field | (extended !== 0 ? 8 : 0);
-const G = (size: number): number => general(reg, rex & 4, size);
+    : field | (extended !== 0 ? 8 : 0) | (further !== 0 ? 16 : 0);
+const G = (size: number): number => general(reg, rex & 4, more & 4, size);
 const E = (size: number): number =>
-  mod === 3 ? general(rm, rex & 1, size) : MEM;
+  mod === 3 ? general(rm, rex & 1, more & 1, size) : MEM;
+/** The one an opcode's lowest bits say. */
+const O = (c: number, size: number): number =>
+  general(c & 7, rex & 1, more & 1, size);
 /** xmm registers. */
 const V = (): number => reg | ((rex & 4) << 1);
 const W = (): number => (mod === 3 ? rm | ((rex & 1) << 3) : MEM);
@@ -176,6 +187,7 @@ export function decode(
   selectors = segments;
   p = at;
   rex = 0;
+  more = 0;
   const i: Insn = {
     run: unset,
     quick: 0,
@@ -209,6 +221,7 @@ export function decode(
     second: -1,
     strays: 0,
     targets: null,
+    apx: null,
     evex: null,
     mask: null,
   };
@@ -249,6 +262,11 @@ export function decode(
   if ((c & 0xf0) === 0x40) {
     rex = c;
     c = byte();
+  } else if (c === 0xd5) {
+    rex2(i, wide, wide || i.a32 || lock || i.rep !== 0);
+    i.len = p - at;
+    if (i.len > LONGEST || (lock && !lockable(i))) i.op = Op.Invalid;
+    return i;
   }
   // The size of what isn't a byte.
   const v = rex & 8 ? 8 : wide ? 2 : 4;
@@ -304,8 +322,8 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
   }
   if (c >= 0x50 && c < 0x60) {
     i.op = c < 0x58 ? Op.Push : Op.Pop;
-    i.size = wide ? 2 : 8;
-    i.d = i.s = (c & 7) | ((rex & 1) << 3);
+    i.size = wide && !(rex & 8) ? 2 : 8;
+    i.d = i.s = O(c, 8);
     return;
   }
   if (c >= 0x70 && c < 0x80) {
@@ -315,7 +333,7 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
     return;
   }
   if (c >= 0x90 && c < 0x98) {
-    const r = (c & 7) | ((rex & 1) << 3);
+    const r = O(c, 8);
     if (r === 0) {
       i.op = Op.Nop;
       return;
@@ -329,7 +347,7 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
   if (c >= 0xb0 && c < 0xc0) {
     i.op = Op.Mov;
     i.size = c < 0xb8 ? 1 : v;
-    i.d = general(c & 7, rex & 1, i.size);
+    i.d = O(c, i.size);
     i.s = IMM;
     if (i.size === 8) {
       i.imm = dword();
@@ -358,7 +376,7 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
     case 0x68:
     case 0x6a:
       i.op = Op.Push;
-      i.size = wide ? 2 : 8;
+      i.size = wide && !(rex & 8) ? 2 : 8;
       i.s = IMM;
       immediate(i, c === 0x6a ? 1 : i.size);
       return;
@@ -426,7 +444,7 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
       modrm(i);
       if (reg !== 0) return;
       i.op = Op.Pop;
-      i.size = wide ? 2 : 8;
+      i.size = wide && !(rex & 8) ? 2 : 8;
       i.d = E(i.size);
       return;
     case 0x98:
@@ -441,7 +459,7 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
     case 0x9c:
     case 0x9d:
       i.op = c === 0x9c ? Op.Pushf : Op.Popf;
-      i.size = wide ? 2 : 8;
+      i.size = wide && !(rex & 8) ? 2 : 8;
       return;
     case 0x9e:
       i.op = Op.Sahf;
@@ -614,7 +632,7 @@ function oneByte(i: Insn, c: number, v: number, wide: boolean): void {
         i.s = E(8);
       } else if (c === 0xff && reg === 6) {
         i.op = Op.Push;
-        i.size = wide ? 2 : 8;
+        i.size = wide && !(rex & 8) ? 2 : 8;
         i.s = E(8);
       }
       return;
@@ -659,7 +677,7 @@ function twoByte(i: Insn, wide: boolean, v: number): void {
   if (c >= 0xc8 && c < 0xd0) {
     i.op = Op.Bswap;
     i.size = v;
-    i.d = (c & 7) | ((rex & 1) << 3);
+    i.d = O(c, 8);
     return;
   }
   const arithmetic = ARITHMETIC[c];
@@ -1275,6 +1293,11 @@ function vex(i: Insn, c: number): void {
   const prefix = more & 3;
   i.vex = long ? 2 : 1;
   if (masks(i, map, prefix, other, long)) return;
+  if (map === 5) {
+    eighths(i, prefix, other, long);
+    return;
+  }
+  if (map === 2 && tiles(i, prefix, other, long)) return;
   i.rep = prefix === 2 ? 3 : prefix === 3 ? 2 : 0;
   if (map === 1) {
     if (b[p] === 0x77) {
@@ -1689,18 +1712,23 @@ function evex(i: Insn): void {
   const map = p0 & 7;
   const w = p1 >> 7;
   rex = 0x40 | (w << 3) | ((~p0 >> 5) & 7);
+  if (map === 4) return promoted(i, c, p0, p1, p2);
+  more = ((p0 >> 3) & 1) | ((~p1 >> 1) & 2);
+  if (ofRow(i, map, c, p0, p1, p2) || alsoVex(i, map, c, p0, p1, p2)) return;
   modrm(i);
   const memory = mod !== 3;
   const form = formOf(map, p1 & 3, w, c, reg);
-  if (form === undefined || p0 & 8 || !(p1 & 4)) return;
+  if (form === undefined) return;
+  // (Without an address the index's bit is AVX10's.)
+  if (!memory && more & 2) return;
   if (form.imm) i.imm = byte();
   const { masked, place, rounds } = form;
   const k = p2 & 7;
   const zeroing = p2 > 127;
   const b1 = (p2 & 16) !== 0;
   let l = (p2 >> 5) & 3;
-  const more = p2 & 8 ? 0 : 16;
-  const other = ((~p1 >> 3) & 15) | more;
+  const upper = p2 & 8 ? 0 : 16;
+  const other = ((~p1 >> 3) & 15) | upper;
   const extended = p0 & 16 ? 0 : 16;
   if (place === (memory ? 1 : 2)) return;
   if (memory ? b1 && form.bcast === 0 : b1 && rounds === 0) return;
@@ -1716,25 +1744,20 @@ function evex(i: Insn): void {
   const vectorIndexed = masked === 3;
   if (vectorIndexed) {
     if (rm !== 4 || other & 15) return;
-    i.index = element | more;
+    i.index = (element & 15) | upper;
   }
   const one = form.name === "moveOne" && memory;
   if ((!form.two || one) && !form.shift && !vectorIndexed && other !== 0)
     return;
   // The two operands the ModRM byte says.
-  const ofReg =
-    form.reg === "v"
-      ? reg | ((rex & 4) << 1) | extended
-      : form.reg === "g"
-        ? reg | ((rex & 4) << 1)
-        : reg;
+  const ofReg = form.reg === "k" ? reg : reg | ((rex & 4) << 1) | extended;
   if (form.reg === "k" && (rex & 4 || extended)) return;
   const ofRm = memory
     ? MEM
     : form.rm === "v"
       ? rm | ((rex & 1) << 3) | ((rex & 2) << 3)
       : form.rm === "g"
-        ? rm | ((rex & 1) << 3)
+        ? E(8)
         : rm;
   const length = 16 << l;
   i.d = form.shift ? other : form.store ? ofRm : ofReg;
@@ -1746,4 +1769,362 @@ function evex(i: Insn): void {
   i.op = Op.Evex;
   i.size = length;
   i.evex = { form, length, k, zeroing, bcast, control };
+}
+
+// ---------------------------------------------------- APX
+
+/** What the REX2 prefix may be before: the opcodes there are without it. */
+function rex2(i: Insn, wide: boolean, prefixed: boolean): void {
+  const payload = byte();
+  rex = 0x40 | (payload & 15);
+  more = (payload >> 4) & 7;
+  const size = rex & 8 ? 8 : wide ? 2 : 4;
+  if (payload > 127) {
+    const c = b[p];
+    // (Which have no registers to say, or say more bytes; or keep the state of those.)
+    if ((c & 0xf0) === 0x30 || (c & 0xf0) === 0x80 || c === 0x38 || c === 0x3a)
+      return;
+    // (XSAVE, XRSTOR and XSAVEC.)
+    const field = (b[p + 1] >> 3) & 7;
+    if (
+      (c === 0xae && b[p + 1] < 0xc0 && field > 3 && field < 7) ||
+      (c === 0xc7 && field !== 1)
+    )
+      return;
+    return twoByte(i, wide, size);
+  }
+  const c = byte();
+  // (Bits that say registers don't matter to it.)
+  if (c === 0xa1 && !(rex & 8) && !prefixed) {
+    i.op = Op.JmpAbs;
+    i.imm = dword();
+    i.immHi = dword();
+    return;
+  }
+  const row = c >> 4;
+  if (row === 4 || row === 7 || row === 10 || row === 14) return;
+  if (c === 0x0f || c === 0x62 || c === 0xc4 || c === 0xc5 || c === 0xd5)
+    return;
+  // (With W, push and pop say that they belong together, which is nothing here.)
+  oneByte(i, c, size, wide);
+}
+
+const apx = (i: Insn, to: number, quiet: boolean): void => {
+  if (to >= 0 || quiet) i.apx = { to, quiet };
+};
+
+/** Those of VEX's that are EVEX's for the sake of more registers: whether it was one. */
+function alsoVex(
+  i: Insn,
+  map: number,
+  c: number,
+  p0: number,
+  p1: number,
+  p2: number,
+): boolean {
+  const masks1 = map === 1 && c >= 0x90 && c < 0x94;
+  const general2 = map === 2 && c >= 0xf2 && c < 0xf8;
+  const tiled = map === 2 && c >= 0x49 && c <= 0x4b;
+  if (!masks1 && !general2 && !tiled && !(map === 3 && c === 0xf0))
+    return false;
+  more |= (~p0 >> 2) & 4;
+  const quiet = (p2 & 4) !== 0;
+  if (p2 & 0xf3) return true;
+  const other = ((~p1 >> 3) & 15) | (p2 & 8 ? 0 : 16);
+  if (more & 2 && b[p] > 0xbf) return true;
+  p--;
+  if (tiled) {
+    // (Only what has an address.)
+    if (!quiet && b[p + 1] < 0xc0) tiles(i, p1 & 3, other, false);
+    return true;
+  }
+  if (masks1) {
+    if (!quiet) masks(i, map, p1 & 3, other, false);
+    return true;
+  }
+  if (map === 3) only3a(i, c, p1 & 3, other, false);
+  else only38(i, c, p1 & 3, other, false);
+  if (other !== 0 && i.op === Op.Shiftx && i.v < 0) i.op = Op.Invalid;
+  if (!quiet) return true;
+  if (
+    i.op === Op.Andn ||
+    i.op === Op.Bls ||
+    i.op === Op.Bzhi ||
+    i.op === Op.Bextr
+  )
+    apx(i, -1, true);
+  else i.op = Op.Invalid;
+  return true;
+}
+
+/** AMX's, with VEX, or with EVEX for the sake of more registers: whether it was one. */
+function tiles(i: Insn, prefix: number, other: number, long: boolean): boolean {
+  const c = b[p];
+  if ((c < 0x49 || c > 0x4b) && c !== 0x5c && c !== 0x5e && c !== 0x6c)
+    return false;
+  p++;
+  modrm(i);
+  if (rex & 8 || long) return true;
+  // (No vectors: nothing's 0 above anything.)
+  i.vex = 0;
+  const of = (what: Tile, d: number, s: number): true => {
+    i.op = Op.Amx;
+    i.aux = what;
+    i.d = d;
+    i.s = s;
+    return true;
+  };
+  if (c > 0x4b) {
+    if (mod !== 3 || rex & 5 || other > 7) return true;
+    const what =
+      c === 0x5e
+        ? [
+            Tile.UnsignedUnsigned,
+            Tile.UnsignedSigned,
+            Tile.SignedUnsigned,
+            Tile.SignedSigned,
+          ][prefix]
+        : c === 0x5c
+          ? [-1, -1, Tile.Brain, Tile.Half][prefix]
+          : [Tile.Real, Tile.Imaginary, -1, -1][prefix];
+    if (what < 0) return true;
+    i.v = other;
+    return of(what, reg, rm);
+  }
+  if (other !== 0) return true;
+  if (c !== 0x49) {
+    if (mod === 3 || rm !== 4 || prefix === 0 || rex & 4) return true;
+    // (4a's say that others may read it, too: that's nothing here.)
+    if (c === 0x4a && prefix === 2) return true;
+    return prefix === 2 ? of(Tile.Store, MEM, reg) : of(Tile.Load, reg, MEM);
+  }
+  if (mod !== 3) {
+    if (reg !== 0 || prefix > 1) return true;
+    return prefix === 0
+      ? of(Tile.Configure, 0, MEM)
+      : of(Tile.Configured, MEM, 0);
+  }
+  if (rm !== 0) return true;
+  if (prefix === 0 && reg === 0) return of(Tile.Release, 0, 0);
+  if (prefix === 3 && !(rex & 4)) return of(Tile.Zero, reg, 0);
+  return true;
+}
+
+/** AMX's products of eighths of floats, which are all of VEX's fifth map. */
+function eighths(i: Insn, prefix: number, other: number, long: boolean): void {
+  if (byte() !== 0xfd) return;
+  modrm(i);
+  if (rex & 13 || long || mod !== 3 || other > 7) return;
+  i.vex = 0;
+  i.op = Op.Amx;
+  i.aux = [
+    Tile.Eighths,
+    Tile.OtherEighths,
+    Tile.OthersEighths,
+    Tile.EighthsOther,
+  ][prefix];
+  i.d = reg;
+  i.s = rm;
+  i.v = other;
+}
+/** What moves a tile's row, by map, opcode and prefix. */
+const ROWS: { [key: number]: Tile } = {
+  0x24a1: Tile.Row,
+  0x24a2: Tile.RowFloats,
+  0x26d0: Tile.RowHalvesHigh,
+  0x26d1: Tile.RowHalvesLow,
+  0x26d2: Tile.RowBrainLow,
+  0x26d3: Tile.RowBrainHigh,
+  0x3070: Tile.RowHalvesHigh,
+  0x3071: Tile.Row,
+  0x3072: Tile.RowFloats,
+  0x3073: Tile.RowBrainHigh,
+  0x3772: Tile.RowBrainLow,
+  0x3773: Tile.RowHalvesLow,
+};
+/** AMX's that give a vector register a row: whether it was one. */
+function ofRow(
+  i: Insn,
+  map: number,
+  c: number,
+  p0: number,
+  p1: number,
+  p2: number,
+): boolean {
+  const what = ROWS[(map << 12) | (c << 4) | (p1 & 3)] as Tile | undefined;
+  // (Of 64 bytes, without a mask, between registers.)
+  if (what === undefined || b[p] < 0xc0 || (p2 & 0xf7) !== 0x40) return false;
+  modrm(i);
+  const other = ((~p1 >> 3) & 15) | (p2 & 8 ? 0 : 16);
+  if (map === 3) i.imm = byte();
+  if (rex & 11 || more !== 0 || (map === 3 && other !== 0)) return true;
+  i.op = Op.Amx;
+  i.aux = what;
+  i.d = reg | ((rex & 4) << 1) | (p0 & 16 ? 0 : 16);
+  i.s = rm;
+  i.v = map === 3 ? -1 : other;
+  return true;
+}
+
+/** EVEX's fourth map: general instructions, with a destination of their own, or without flags. */
+function promoted(
+  i: Insn,
+  c: number,
+  p0: number,
+  p1: number,
+  p2: number,
+): void {
+  more = ((~p0 >> 2) & 4) | ((~p1 >> 1) & 2) | ((p0 >> 3) & 1);
+  const prefix = p1 & 3;
+  const wide = prefix === 1;
+  const size = rex & 8 ? 8 : wide ? 2 : 4;
+  const own = (p2 & 16) !== 0;
+  const quiet = (p2 & 4) !== 0;
+  const other = ((~p1 >> 3) & 15) | (p2 & 8 ? 0 : 16);
+  const fail = (): void => {
+    i.op = Op.Invalid;
+  };
+  /** The two operands: which is where it goes, as opcodes say. */
+  const operands = (op: Op, n: number, toRm: boolean): void => {
+    modrm(i);
+    i.op = op;
+    i.size = n;
+    i.d = toRm ? E(n) : G(n);
+    i.s = toRm ? G(n) : E(n);
+  };
+  // Comparisons that depend on a condition have that where others have flags and a register.
+  const compares = (c >= 0x38 && c < 0x3c) || c === 0x84 || c === 0x85;
+  const group = c === 0x80 || c === 0x81 || c === 0x83;
+  const tests = c === 0xf6 || c === 0xf7;
+  const field = (b[p] >> 3) & 7;
+  // (Without an address there's no index.)
+  if (more & 2 && b[p] > 0xbf) return;
+  if (compares || (group && field === 7) || (tests && field < 2)) {
+    if (prefix > 1 || (!(c & 1) && prefix !== 0) || p2 & 0xf0) return;
+    oneByte(i, c, size, wide);
+    if (i.op !== Op.Alu && i.op !== Op.Test) return;
+    i.v = i.op === Op.Test ? 1 : 0;
+    i.op = Op.Ccmp;
+    i.aux = p2 & 15;
+    const f = (p1 >> 3) & 15;
+    i.rep =
+      (f & 8 ? 2048 : 0) |
+      (f & 4 ? 128 : 0) |
+      (f & 2 ? 64 : 0) |
+      (f & 1 ? 5 : 0);
+    return;
+  }
+  if (p2 & 0xe3) return;
+  if (!own && other !== 0) return;
+  const to = own ? other : -1;
+  if ((c & 0xf0) === 0x40) {
+    if (prefix === 3) {
+      // setcc: all of a register then, if it says so.
+      if (quiet || other !== 0) return;
+      modrm(i);
+      i.op = Op.Setcc;
+      i.aux = c & 15;
+      i.size = 1;
+      i.d = E(1);
+      if (own && i.d !== MEM) apx(i, i.d, false);
+      return;
+    }
+    if (prefix > 1) return;
+    operands(Op.Cmov, size, quiet && !own);
+    i.aux = c & 15;
+    if (own && !quiet) return apx(i, to, false);
+    i.op = Op.Cfcmov;
+    i.v = -1;
+    if (own) {
+      i.v = i.d;
+      i.d = to;
+    }
+    return;
+  }
+  if (prefix > 1) return;
+  switch (c) {
+    case 0x24:
+    case 0x2c:
+    case 0xa5:
+    case 0xad:
+      operands(c === 0x24 || c === 0xa5 ? Op.Shld : Op.Shrd, size, true);
+      i.aux = c > 0x80 ? 1 : 0;
+      if (i.aux === 0) i.imm = byte() & (size === 8 ? 63 : 31);
+      return apx(i, to, quiet);
+    case 0xaf:
+      operands(Op.Imul2, size, false);
+      return apx(i, to, quiet);
+    case 0x88:
+    case 0xf4:
+    case 0xf5:
+      if (own) return;
+      operands(
+        c === 0x88 ? Op.Popcnt : c === 0xf4 ? Op.Tzcnt : Op.Lzcnt,
+        size,
+        false,
+      );
+      return apx(i, -1, quiet);
+    case 0x60:
+    case 0x61:
+      if (own || quiet) return;
+      return operands(Op.Movbe, size, c === 0x61);
+    case 0xf0:
+    case 0xf1:
+      if (own || quiet || (c === 0xf0 && prefix !== 0)) return;
+      modrm(i);
+      i.op = Op.Crc32;
+      i.size = c === 0xf0 ? 1 : size;
+      i.aux = rex & 8 ? 8 : 4;
+      i.d = G(i.aux);
+      i.s = E(i.size);
+      return;
+    case 0x69:
+    case 0x6b:
+      if (other !== 0) return;
+      oneByte(i, c, size, wide);
+      return apx(i, own ? i.d : -1, quiet);
+    case 0x8f:
+    case 0xff:
+      if (c === 0x8f || field === 6) {
+        const pops = c === 0x8f;
+        if (!own || quiet || prefix !== 0) return;
+        modrm(i);
+        const r = E(8);
+        if (mod !== 3 || reg !== (pops ? 0 : 6) || r === 4 || other === 4)
+          return;
+        if (pops && r === other) return;
+        i.op = pops ? Op.Pop2 : Op.Push2;
+        i.size = 8;
+        i.v = other;
+        i.d = i.s = r;
+        return;
+      }
+  }
+  const known =
+    (c < 0x38 && (c & 7) < 4) ||
+    group ||
+    tests ||
+    c === 0xc0 ||
+    c === 0xc1 ||
+    (c >= 0xd0 && c < 0xd4) ||
+    ((c === 0xfe || c === 0xff) && field < 2);
+  if (!known || (!(c & 1) && prefix !== 0)) return;
+  oneByte(i, c, size, wide);
+  switch (i.op) {
+    case Op.Alu:
+      if (quiet && (i.aux === Alu.Adc || i.aux === Alu.Sbb)) return fail();
+      break;
+    case Op.Shift:
+      if (quiet && (i.aux === Shift.Rcl || i.aux === Shift.Rcr)) return fail();
+      break;
+    case Op.Not:
+      if (quiet) return fail();
+      break;
+    case Op.Mul:
+    case Op.Imul1:
+    case Op.Div:
+    case Op.Idiv:
+      if (own) return fail();
+  }
+  apx(i, to, quiet);
 }

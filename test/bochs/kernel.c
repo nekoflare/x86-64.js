@@ -22,8 +22,13 @@ struct test {
   uint8_t code[240];
   uint8_t zmm[32][64];
   uint8_t memory[1024];
+#ifdef TILES
+  /** AMX's: TILECFG and the tiles, as XSAVE has them. */
+  uint8_t tiles[64 + 8192], unused4[448];
+#endif
 };
-_Static_assert(sizeof(struct test) == 3584, "struct test");
+_Static_assert(sizeof(struct test) % 512 == 0, "struct test");
+#define SECTORS (sizeof(struct test) / 512)
 
 extern char stubs[];
 void enter(struct test *);
@@ -90,9 +95,14 @@ __attribute__((section(".start"))) void main(void) {
   __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
   disk(COUNT, 1, ALL, 0);
   uint32_t n = *(uint32_t *)ALL;
-  disk(COUNT + 1, 7 * n, ALL, 0);
+  disk(COUNT + 1, SECTORS * n, ALL, 0);
+#ifdef TILES
+  // XCR0: all that was there, and those.
+  __asm__ volatile("xsetbv" ::"a"(0x600e7), "c"(0), "d"(0));
+  static uint8_t area[11008] __attribute__((aligned(64)));
+#endif
   for (uint32_t i = 0; i < n; i++) {
-    current = (struct test *)(ALL + 3584ul * i);
+    current = (struct test *)ALL + i;
     fill((void *)CODE, 0xcc, 256);
     copy((void *)CODE, current->code, current->length);
     fill((void *)DATA, 0, 0x2000);
@@ -105,10 +115,19 @@ __attribute__((section(".start"))) void main(void) {
     // (Bochs 3.1 takes a page for there that isn't, once a store of vextract's with a
     // mask has failed at it across its beginning: until it forgets what it knew.)
     __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
+#ifdef TILES
+    *(uint64_t *)(area + 512) = 0x60000;
+    copy(area + 2752, current->tiles, sizeof current->tiles);
+    __asm__ volatile("xrstor64 %0" ::"m"(area), "a"(0x60000), "d"(0));
     enter(current);
+    __asm__ volatile("xsave64 %0" : "+m"(area) : "a"(0x60000), "d"(0));
+    copy(current->tiles, area + 2752, sizeof current->tiles);
+#else
+    enter(current);
+#endif
     copy(current->memory, (void *)WINDOW, 1024);
   }
-  disk(COUNT + 1, 7 * n, ALL, 1);
+  disk(COUNT + 1, SECTORS * n, ALL, 1);
   for (const char *s = "Shutdown"; *s; s++) outb(0x8900, *s);
   for (;;) __asm__ volatile("hlt");
 }

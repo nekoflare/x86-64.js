@@ -30,6 +30,7 @@ import type { Block } from "./blocks.js";
 import { generate as generateWasm } from "./generate.js";
 import { holds, pack } from "./flags.js";
 import {
+  AF,
   Alu,
   CF,
   Cc,
@@ -46,7 +47,7 @@ import {
   ZF,
   went,
 } from "./insn.js";
-import type { Insn } from "./insn.js";
+import type { Apx, Insn } from "./insn.js";
 import type { Interpreter } from "./interpret.js";
 import { LONGEST } from "./decode.js";
 import { Why } from "./machine.js";
@@ -82,6 +83,8 @@ import {
   WIDE,
   XMM,
   ZUPPERS,
+  GTEMP,
+  wordOf,
 } from "./state.js";
 
 export type Region = {
@@ -967,12 +970,22 @@ export function createTranslator(
     /** Of the block that's looked at: see `asks`. */
     let asks = 0;
     let sets = 0;
+    /**
+     * APX's registers stay in the state, and are read there and put there: few
+     * programs have them. The one that only its forms have is what it was
+     * given, halves of names.
+     */
+    let spare: [string, string] = ["0", "0"];
     const lo = (r: number): string => {
+      if (r === GTEMP) return spare[0];
+      if (r >= 16) return keep(`S[${wordOf(r)}]`);
       used |= 1 << r;
       if (lower[r] === null) asks |= (1 << r) & ~sets;
       return (lower[r] ??= keep(`a${r}`));
     };
     const hi = (r: number): string => {
+      if (r === GTEMP) return spare[1];
+      if (r >= 16) return keep(`S[${wordOf(r)}+1]`);
       used |= 1 << r;
       const k = kinds[r];
       if (k & Z_) return "0";
@@ -980,7 +993,16 @@ export function createTranslator(
       if (upper[r] === null) asks |= (0x10000 << r) & ~sets;
       return (upper[r] ??= keep(`h${r}`));
     };
+    /** What's known of a register's upper half. */
+    const kindOf = (r: number): number => (r < 16 ? kinds[r] : 0);
     function set(r: number, v: string, vh: string, kind: number): void {
+      if (r >= 16) {
+        const l = keep(v);
+        const h = keep(kind & Z_ ? "0" : kind & S_ ? `${l}>>31` : vh);
+        if (r === GTEMP) spare = [l, h];
+        else say(`S[${wordOf(r)}]=${l};S[${wordOf(r)}+1]=${h};`);
+        return;
+      }
       used |= 1 << r;
       changed |= 1 << r;
       dirty |= 1 << r;
@@ -1017,6 +1039,7 @@ export function createTranslator(
           : r < HIGH
             ? [-256, `(${v})&255`]
             : [-65281, `((${v})&255)<<8`];
+      if (to >= 16) return set(to, `${lo(to)}&${mask}|${value}`, hi(to), 0);
       // (What's above it stays, and so what's known of it does.)
       const l = keep(`${lo(to)}&${mask}|${value}`);
       // (All of it is stored, so what stays has to be there.)
@@ -1186,7 +1209,7 @@ export function createTranslator(
         const { scale } = i;
         if (scale === 0) terms.push([l, hi(i.index)]);
         else {
-          const k = kinds[i.index];
+          const k = kindOf(i.index);
           const up =
             k & Z_
               ? `${l}>>>${32 - scale}`
@@ -1214,7 +1237,7 @@ export function createTranslator(
       (i.seg !== 0 && (i.base === RIP || (i.base >= 0 && i.index >= 0)));
     /** It was reached: the register's upper half is 0. */
     function proven(a: Address): void {
-      if (a.base >= 0) kinds[a.base] |= Z_;
+      if (a.base >= 0 && a.base < 16) kinds[a.base] |= Z_;
     }
     /** Whether so many bytes are on one page, wherever on it. */
     const whole = (u: string, size: number, a: Address): string =>
@@ -1228,6 +1251,7 @@ export function createTranslator(
       2: 0x80000001 | 0,
       4: 0x80000003 | 0,
       8: 0x80000007 | 0,
+      16: 0x8000000f | 0,
     };
     /** Where an address is, by a map: what's said of it, a name. */
     function located(map: "R" | "W", a: Address): string {
@@ -1302,7 +1326,7 @@ export function createTranslator(
         const v = size === 1 ? i.imm & 255 : size === 2 ? i.imm & 65535 : i.imm;
         return [signed(v), signed(i.immHi), constantKind(i.imm, i.immHi)];
       }
-      if (size === 8) return [lo(what), hi(what), kinds[what]];
+      if (size === 8) return [lo(what), hi(what), kindOf(what)];
       return [register(what, size), "0", size === 4 ? Z_ : S_ | Z_];
     }
 
@@ -2499,7 +2523,7 @@ export function createTranslator(
             i.d,
             r,
             rh,
-            i.size === 4 ? Z_ : (b[2] & Z_) | (b[2] & kinds[i.v] & S_),
+            i.size === 4 ? Z_ : (b[2] & Z_) | (b[2] & kindOf(i.v) & S_),
           );
           return true;
         }
@@ -2744,14 +2768,128 @@ export function createTranslator(
       if ((i.d === MEM || i.s === MEM) && strange(i) && i.op !== Op.Nop)
         return perform();
       if (often(i) && onlyOne(i)) return perform();
+      if (i.apx !== null) return extendedly(i, i.apx);
       if (i.vex === 0) return plain(i);
       if (!vexed(i)) return perform();
       const vectors = careful ? vexWrites(i) : 0;
       if (vectors !== 0) say(`S[${ZUPPERS}]&=${~vectors};`);
     }
+    /**
+     * APX's forms: with a destination of its own, it's done with names that
+     * are no register's. If flags are to stay, it's done as if nobody asked
+     * for any: those there are are what they were then.
+     */
+    function extendedly(i: Insn, { to, quiet }: Apx): void {
+      const { size } = i;
+      const was = { flags, live };
+      const n = performed.length;
+      if (quiet) live = 0;
+      if (to >= 0) {
+        const [v, vh] = value(i, i.d, size);
+        spare = [keep(v), size === 8 ? keep(vh) : "0"];
+      }
+      const f = { ...i, apx: null, d: to < 0 ? i.d : GTEMP };
+      if (i.vex === 0) plain(f);
+      else if (!vexed(f)) perform();
+      if (quiet) live = was.live;
+      // (The interpreter did all of it, if it was asked to.)
+      if (performed.length > n) return;
+      if (quiet) flags = was.flags;
+      if (to < 0) return;
+      set(to, register(GTEMP, size), spare[1], size === 8 ? 0 : Z_);
+    }
+    /** Those of the flags that are asked for (AF isn't one there may be), packed. */
+    function packing(which: number): string {
+      if (flags.at === "packed") return flags.f;
+      const some = [
+        [CF, Cc.B, 0],
+        [PF, Cc.P, 2],
+        [ZF, Cc.E, 6],
+        [SF, Cc.S, 7],
+        [OF, Cc.O, 11],
+      ]
+        .filter(([bit]) => which & bit)
+        .map(([, cc, by]) => `(${condition(cc)}?${1 << by}:0)`);
+      return some.length === 0 ? "0" : some.join("|");
+    }
     function plain(i: Insn): void {
       const { size } = i;
       switch (i.op) {
+        case Op.Ccmp: {
+          if (live & AF) return perform();
+          const a = value(i, i.d, size);
+          const b = value(i, i.s, size);
+          if (live === 0) {
+            flags = { at: "nowhere" };
+            return;
+          }
+          // (Parity's two are always so, and never.)
+          const so = keep(
+            i.aux >> 1 === Cc.P >> 1
+              ? `${i.aux === Cc.P}`
+              : `${condition(i.aux)}`,
+          );
+          arithmetic(i.v ? Alu.And : Alu.Cmp, size, a, b);
+          flags = {
+            at: "packed",
+            f: keep(`${so}?${packing(live)}:${i.rep}`),
+          };
+          return;
+        }
+        case Op.Cfcmov: {
+          const so = keep(condition(i.aux));
+          // (What memory there is is only touched if it's so.)
+          if (i.d === MEM) {
+            const a = memory(i);
+            const [v, vh] = value(i, i.s, size);
+            const u = located("W", a);
+            sure(`!${so}||${reached(u, masks[size], a)}`);
+            say(`if(${so}){`);
+            put(u, size, v, vh);
+            say("}");
+            return;
+          }
+          let b: string[];
+          if (i.s === MEM) {
+            const a = memory(i);
+            const u = located("R", a);
+            sure(`!${so}||${reached(u, masks[size], a)}`);
+            b = size === 2 ? [`H[${u}>>1]`] : [`I[${u}>>2]`, `I[(${u}>>2)+1]`];
+          } else b = value(i, i.s, size).slice(0, 2) as string[];
+          const a = i.v < 0 ? ["0", "0"] : value(i, i.v, size);
+          return set(
+            i.d,
+            `${so}?${b[0]}:${a[0]}`,
+            size === 8 ? `${so}?${b[1]}:${a[1]}` : "0",
+            size === 8 ? 0 : Z_,
+          );
+        }
+        case Op.Push2: {
+          const a: Address = {
+            at: keep(`${lo(RSP)}-16|0`),
+            up: hi(RSP),
+            base: RSP,
+          };
+          const [v, vh] = value(i, i.v, 8);
+          const [w, wh] = value(i, i.s, 8);
+          const u = located("W", a);
+          sure(reached(u, masks[16], a));
+          proven(a);
+          put(u, 8, w, wh);
+          put(keep(`${u}+8`), 8, v, vh);
+          return set(RSP, a.at, "0", Z_);
+        }
+        case Op.Pop2: {
+          const a = top();
+          const u = located("R", a);
+          sure(reached(u, masks[16], a));
+          proven(a);
+          const [v, vh] = there(u, 8);
+          const [w, wh] = there(keep(`${u}+8`), 8);
+          release(16);
+          set(i.v, v, vh, 0);
+          return set(i.d, w, wh, 0);
+        }
         case Op.Nop:
           return;
         case Op.Alu: {
@@ -2888,8 +3026,7 @@ export function createTranslator(
           const mem = i.d === MEM;
           const u = mem ? change(memory(i), size) : "";
           const [a, ah] = mem ? there(u, size) : value(i, i.d, size);
-          const kind =
-            mem || i.op === Op.Neg ? 0 : kinds[i.d < 16 ? i.d : 0] & S_;
+          const kind = mem || i.op === Op.Neg ? 0 : kindOf(i.d) & S_;
           const [r, rh] =
             i.op === Op.Neg
               ? arithmetic(Alu.Sub, size, ["0", "0", S_ | Z_], [a, ah, 0])
@@ -3081,7 +3218,7 @@ export function createTranslator(
           const [v, vh, kind] = value(i, i.s, size);
           const c = keep(condition(i.aux));
           if (size === 2) return setRegister(i.d, 2, `${c}?${v}:${lo(i.d)}`);
-          const was = kinds[i.d];
+          const was = kindOf(i.d);
           const r = `${c}?${v}:${lo(i.d)}`;
           if (size === 4)
             return set(i.d, r, `${c}?0:${hi(i.d)}`, 4 === size ? Z_ : was);
@@ -3324,7 +3461,7 @@ export function createTranslator(
       const mem = i.d === MEM;
       const u = mem ? change(memory(i), size) : "";
       const [a0, ah0] = mem ? there(u, size) : value(i, i.d, size);
-      const was = mem || size !== 8 ? 0 : kinds[i.d];
+      const was = mem || size !== 8 ? 0 : kindOf(i.d);
       const a = keep(a0);
       const ah = size === 8 ? keep(ah0) : "0";
       let r: string;

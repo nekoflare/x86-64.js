@@ -21,7 +21,8 @@ import {
   ZF,
   went,
 } from "./insn.js";
-import type { Insn } from "./insn.js";
+import { createAmx } from "./amx.js";
+import type { Apx, Insn } from "./insn.js";
 import { Access, FAULT, PAGE } from "./memory.js";
 import type { Memory } from "./memory.js";
 import {
@@ -60,6 +61,9 @@ import {
   XMM,
   Z16,
   ZHI,
+  EGPR,
+  GTEMP,
+  wordOf,
   ZUPPERS,
 } from "./state.js";
 import {
@@ -85,7 +89,16 @@ const WIDER = [
   [5, 1088, 64],
   [6, 1152, 512],
   [7, 1664, 1024],
+  [17, 2752, 64],
+  [18, 2816, 8192],
+  [19, 960, 128],
 ];
+/** APX's r16-r31, which are before those, and all there is up to there. */
+const APX_FEATURE = 1 << 19;
+const APX_SIZE = 1088;
+/** AMX's configuration and its tiles, after all others. */
+const AMX_FEATURES = 3 << 17;
+const AMX_SIZE = 11008;
 
 /** 0-3 for sizes 1-8. */
 const sizeOf = (size: number): number =>
@@ -98,6 +111,10 @@ export type Identity = {
   name: string;
   /** Whether they're told of AVX-512. */
   avx512: boolean;
+  /** And of APX. */
+  apx: boolean;
+  /** And of AMX. */
+  amx: boolean;
   /** The upper half of a zmm register is about to be written, for the first time. */
   widened(): void;
   /** The time stamp counter. */
@@ -132,7 +149,18 @@ export function createInterpreter(
   const { read8, read16, read32, read64, read128, upper } = M;
   const { write8, write16, write32, write64, write128, writable, U8 } = M;
   const { F, D } = sse;
-  const features = identity.avx512 ? WIDE_FEATURES : FEATURES;
+  const features =
+    (identity.avx512 ? WIDE_FEATURES : FEATURES) |
+    (identity.apx ? APX_FEATURE : 0) |
+    (identity.amx ? AMX_FEATURES : 0);
+  /** What XSAVE takes for all of it. */
+  const areaSize = identity.amx
+    ? AMX_SIZE
+    : identity.avx512
+      ? WIDE_SIZE
+      : identity.apx
+        ? APX_SIZE
+        : XSAVE_SIZE;
 
   /** The upper half of whatever was worked out last. */
   let H = 0;
@@ -148,15 +176,15 @@ export function createInterpreter(
     let lo = i.disp;
     let hi = lo >> 31;
     if (i.base >= 0) {
-      const bl = i.base === RIP ? next : S[2 * i.base];
-      const bh = i.base === RIP ? nextHi : S[2 * i.base + 1];
+      const bl = i.base === RIP ? next : S[wordOf(i.base)];
+      const bh = i.base === RIP ? nextHi : S[wordOf(i.base) + 1];
       const r = (lo + bl) | 0;
       hi = (hi + bh + (r >>> 0 < lo >>> 0 ? 1 : 0)) | 0;
       lo = r;
     }
     if (i.index >= 0) {
-      let il = S[2 * i.index];
-      let ih = S[2 * i.index + 1];
+      let il = S[wordOf(i.index)];
+      let ih = S[wordOf(i.index) + 1];
       const n = i.scale;
       if (n > 0) {
         ih = (ih << n) | (il >>> (32 - n));
@@ -205,22 +233,23 @@ export function createInterpreter(
   }
   function getReg(r: number, size: number): number {
     if (size === 8) {
-      H = S[2 * r + 1];
-      return S[2 * r];
+      H = S[wordOf(r) + 1];
+      return S[wordOf(r)];
     }
-    if (size === 4) return S[2 * r];
-    if (size === 2) return S[2 * r] & 0xffff;
-    return r < HIGH ? S[2 * r] & 255 : (S[2 * (r - HIGH)] >> 8) & 255;
+    if (size === 4) return S[wordOf(r)];
+    if (size === 2) return S[wordOf(r)] & 0xffff;
+    return r < HIGH ? S[wordOf(r)] & 255 : (S[2 * (r - HIGH)] >> 8) & 255;
   }
   function setReg(r: number, size: number, v: number, vh: number): void {
     if (size === 8) {
-      S[2 * r] = v;
-      S[2 * r + 1] = vh;
+      S[wordOf(r)] = v;
+      S[wordOf(r) + 1] = vh;
     } else if (size === 4) {
-      S[2 * r] = v;
-      S[2 * r + 1] = 0;
-    } else if (size === 2) S[2 * r] = (S[2 * r] & ~0xffff) | (v & 0xffff);
-    else if (r < HIGH) S[2 * r] = (S[2 * r] & ~255) | (v & 255);
+      S[wordOf(r)] = v;
+      S[wordOf(r) + 1] = 0;
+    } else if (size === 2)
+      S[wordOf(r)] = (S[wordOf(r)] & ~0xffff) | (v & 0xffff);
+    else if (r < HIGH) S[wordOf(r)] = (S[wordOf(r)] & ~255) | (v & 255);
     else S[2 * (r - HIGH)] = (S[2 * (r - HIGH)] & ~0xff00) | ((v & 255) << 8);
   }
   function get(i: Insn, what: number, size: number): number {
@@ -480,8 +509,8 @@ export function createInterpreter(
   const big = (lo: number, hi: number): bigint =>
     (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
   const setBig = (r: number, v: bigint): void => {
-    S[2 * r] = Number(v & 0xffffffffn) | 0;
-    S[2 * r + 1] = Number((v >> 32n) & 0xffffffffn) | 0;
+    S[wordOf(r)] = Number(v & 0xffffffffn) | 0;
+    S[wordOf(r) + 1] = Number((v >> 32n) & 0xffffffffn) | 0;
   };
 
   function divide(i: Insn): void {
@@ -742,10 +771,11 @@ export function createInterpreter(
 
   /** rsi or rdi goes on by so many bytes. */
   function advance(r: number, by: number): void {
-    const lo = S[2 * r];
+    const lo = S[wordOf(r)];
     const to = (lo + by) | 0;
-    S[2 * r + 1] = S[2 * r + 1] + (by >> 31) + (to >>> 0 < lo >>> 0 ? 1 : 0);
-    S[2 * r] = to;
+    S[wordOf(r) + 1] =
+      S[wordOf(r) + 1] + (by >> 31) + (to >>> 0 < lo >>> 0 ? 1 : 0);
+    S[wordOf(r)] = to;
   }
   /** rcx, at most 2^53; and less of it. */
   const counted = (): number =>
@@ -885,6 +915,12 @@ export function createInterpreter(
     writable,
     widened,
   });
+  const T = createAmx(S, M, {
+    address,
+    high: () => EH,
+    exception,
+    store: E.store,
+  });
   function widened(): void {
     S[WIDE] = 1;
     identity.widened();
@@ -905,7 +941,14 @@ export function createInterpreter(
     const vendor = identity.vendor.padEnd(12, " ");
     const name = identity.name.slice(0, 47).padEnd(48, "\0");
     if (leaf === 0 || leaf === 0x80000000) {
-      r[0] = leaf === 0 ? 13 : 0x80000008 | 0;
+      r[0] =
+        leaf !== 0
+          ? 0x80000008 | 0
+          : identity.apx
+            ? 0x29
+            : identity.amx
+              ? 0x1e
+              : 13;
       r[1] = letters(vendor, 0);
       r[3] = letters(vendor, 4);
       r[2] = letters(vendor, 8);
@@ -937,16 +980,40 @@ export function createInterpreter(
       r[1] = bits(3, 5, 8, 9);
       // F, DQ, CD, BW, VL.
       if (identity.avx512) r[1] |= bits(16, 17, 28, 30, 31);
+      if (identity.apx || identity.amx) r[0] = 1;
+      // Its halves of brain's, tiles, its bytes.
+      if (identity.amx) r[3] = bits(22, 24, 25);
+    } else if (leaf === 7 && S[2 * RCX] === 1) {
+      if (identity.apx) r[3] |= bits(21);
+      // IEEE's halves; and complex numbers of those.
+      if (identity.amx) {
+        r[0] |= bits(21);
+        r[3] |= bits(8);
+      }
+    } else if (leaf === 0x1d && identity.amx) {
+      // The one way there is to have tiles: 8 of 1 KiB, of 16 rows of 64 bytes.
+      if (S[2 * RCX] === 0) r[0] = 1;
+      else if (S[2 * RCX] === 1)
+        [r[0], r[1], r[2]] = [0x04002000, 0x00080040, 16];
+    } else if (leaf === 0x1e && identity.amx) {
+      // What's multiplied has as many as 16 rows, and 64 bytes a row; and all that again.
+      if (S[2 * RCX] === 0) [r[0], r[1]] = [1, 0x4010];
+      else if (S[2 * RCX] === 1) r[0] = 0x11f;
+    }
+    // (Three operands, no flags, and the conditional ones.)
+    else if (leaf === 0x29 && S[2 * RCX] === 0 && identity.apx) {
+      r[1] = 1;
     } else if (leaf === 13) {
       // XSAVE's: what there is and how much it takes, XSAVEC, where AVX's is.
       const sub = S[2 * RCX];
-      const size = identity.avx512 ? WIDE_SIZE : XSAVE_SIZE;
-      if (sub === 0) [r[0], r[1], r[2]] = [features, size, size];
+      if (sub === 0) [r[0], r[1], r[2]] = [features, areaSize, areaSize];
       else if (sub === 1) [r[0], r[1]] = [2, compactSize(features)];
       else if (sub === 2) [r[0], r[1]] = [256, 576];
-      else if (identity.avx512)
+      else
         for (const [n, at, length] of WIDER)
-          if (sub === n) [r[0], r[1]] = [length, at];
+          if (sub === n && (features >> n) & 1)
+            // (Compacted, tiles would begin at a multiple of 64: they do.)
+            [r[0], r[1], r[2]] = [length, at, AMX_FEATURES & (1 << n) ? 2 : 0];
     } else if (leaf === 0x80000001) {
       // LAHF and SAHF, LZCNT; SYSCALL, NX, long mode.
       r[2] = bits(0, 5);
@@ -1391,7 +1458,7 @@ export function createInterpreter(
     const v = get(i, i.s, i.size);
     const vh = H;
     if (condition(i.aux)) setReg(i.d, i.size, v, vh);
-    else if (i.size === 4) S[2 * i.d + 1] = 0;
+    else if (i.size === 4) S[wordOf(i.d) + 1] = 0;
   };
   run[Op.Loop] = (i) => {
     const wide = !i.a32;
@@ -1548,7 +1615,9 @@ export function createInterpreter(
     [at(ZHI), 1152, 512],
     [at(Z16), 1664, 1024],
   ];
-  /** The FPU's and SSE's state, as FXSAVE64 has it: 512 bytes; or as XSAVE does, with AVX's: 832; or with AVX-512's: 2688. */
+  /** APX's registers. */
+  const more = new Uint8Array(S.buffer, S.byteOffset + 4 * EGPR, 128);
+  /** The FPU's and SSE's state, as FXSAVE64 has it: 512 bytes; or as XSAVE does, with AVX's: 832; with APX's registers: 1088; with AVX-512's: 2688; or with AMX's tiles: 11008. */
   function save(area: Uint8Array): void {
     x87.save(area);
     const v = new DataView(area.buffer, area.byteOffset);
@@ -1558,7 +1627,14 @@ export function createInterpreter(
     if (area.length < XSAVE_SIZE) return;
     area.set(ymmBytes, 576);
     area[512] = FEATURES;
+    if (area.length < APX_SIZE) return;
+    area.set(more, 960);
+    if (identity.apx) area[514] = APX_FEATURE >> 16;
     if (area.length < WIDE_SIZE) return;
+    if (area.length >= AMX_SIZE) {
+      T.save(area, 2752);
+      if (identity.amx) area[514] |= AMX_FEATURES >> 16;
+    }
     for (let r = 0; r < 16; r++) E.uppers(r);
     for (const [from, to, n] of parts)
       area.set(stateBytes.subarray(from, from + n), to);
@@ -1572,9 +1648,15 @@ export function createInterpreter(
     S[UPPERS] = 0xffff;
     if (area.length >= XSAVE_SIZE) ymmBytes.set(area.subarray(576, 832));
     else ymmBytes.fill(0);
+    if (area.length < APX_SIZE) return;
+    more.set(area.subarray(960, APX_SIZE));
     if (area.length < WIDE_SIZE) return;
+    if (area.length >= AMX_SIZE) T.restore(area, 2752);
     for (const [to, from, n] of parts)
       stateBytes.set(area.subarray(from, from + n), to);
+    // (Who has it for the tiles may have nothing above ymm registers.)
+    if (S[WIDE] === 0 && area.subarray(1152, 1664).every((b) => b === 0))
+      return;
     S[ZUPPERS] = 0xffff;
     if (S[WIDE] === 0) widened();
   }
@@ -1789,7 +1871,7 @@ export function createInterpreter(
       }
       const long = i.immHi !== 0;
       const x = Math.abs(
-        long ? toDouble(S[2 * reg], S[2 * reg + 1]) : S[2 * reg],
+        long ? toDouble(S[wordOf(reg)], S[wordOf(reg) + 1]) : S[wordOf(reg)],
       );
       return Math.min(x, n);
     };
@@ -2125,7 +2207,7 @@ export function createInterpreter(
     return r;
   }
   const isNear = (i: Insn): boolean =>
-    i.base >= 0 && i.base < RIP && i.index < 0 && i.seg === 0 && !i.a32;
+    i.base >= 0 && i.base < 16 && i.index < 0 && i.seg === 0 && !i.a32;
 
   const movRR8 = (i: Insn): void => {
     S[2 * i.d] = S[2 * i.s];
@@ -2441,6 +2523,8 @@ export function createInterpreter(
     if (i.op === Op.Jmp) return jmp;
     if (i.op === Op.Jcc)
       return aux === Cc.E ? jccE : aux === Cc.NE ? jccNE : jcc;
+    // (APX's registers are somewhere else than these look for them.)
+    if ((d >= 16 && d < MEM) || (s >= 16 && s < MEM)) return null;
     if (i.op === Op.Shift)
       return rd && s === IMM && aux >= Shift.Shl && size >= 4 && i.imm > 0
         ? size === 4
@@ -2571,6 +2655,7 @@ export function createInterpreter(
    * 16 bytes becomes 0.
    */
   function handler(i: Insn): (i: Insn) => void {
+    if (i.apx !== null) return extended(i, i.apx);
     if (i.evex !== null) return E.handler(i, i.evex);
     if (i.op === Op.Mask) return E.masks(i);
     const vectors = vexWrites(i);
@@ -2581,6 +2666,87 @@ export function createInterpreter(
       S[ZUPPERS] &= ~vectors;
     };
   }
+  /**
+   * APX's forms of what there's without it, as that does them: on a register
+   * nobody else has, if it has a destination of its own; and flags are put
+   * back, if it's to leave them.
+   */
+  function extended(i: Insn, { to, quiet }: Apx): () => void {
+    const { d, size } = i;
+    const plain = { ...i, apx: null, d: to < 0 ? d : GTEMP };
+    const f = narrow(plain);
+    const done = (): void => {
+      if (to < 0) return f(plain);
+      const v = get(i, d, size);
+      setReg(GTEMP, 8, v, H);
+      f(plain);
+      const r = getReg(GTEMP, size);
+      setReg(to, size === 8 ? 8 : 4, r, H);
+    };
+    if (!quiet) return done;
+    const kept = new Int32Array(FLAG_R + 2 - FLAG_KIND);
+    return () => {
+      for (let n = 0; n < kept.length; n++) kept[n] = S[FLAG_KIND + n];
+      done();
+      for (let n = 0; n < kept.length; n++) S[FLAG_KIND + n] = kept[n];
+    };
+  }
+  /** A condition of APX's: parity's two are always so, and never. */
+  const suits = (cc: number): boolean =>
+    cc === Cc.P ? true : cc === Cc.NP ? false : condition(cc);
+  run[Op.Ccmp] = (i) => {
+    const so = suits(i.aux);
+    // (Memory is read whether it is or not.)
+    const a = get(i, i.d, i.size);
+    const ah = H;
+    const b = get(i, i.s, i.size);
+    if (so) alu(i.v ? Alu.And : Alu.Cmp, i.size, a, ah, b, H);
+    else setFlags(i.rep);
+  };
+  run[Op.Cfcmov] = (i) => {
+    const { size, d, v } = i;
+    const so = condition(i.aux);
+    if (d === MEM) {
+      if (!so) return;
+      const a = getReg(i.s, size);
+      const ah = H;
+      const lo = address(i);
+      return storeAt(lo, EH, size, a, ah);
+    }
+    const a = so ? get(i, i.s, size) : v < 0 ? 0 : getReg(v, size);
+    setReg(d, size === 8 ? 8 : 4, a, so || v >= 0 ? H : 0);
+  };
+  run[Op.Push2] = (i) => {
+    const lo = S[2 * RSP];
+    const hi = S[2 * RSP + 1];
+    if (lo & 15) exception(13);
+    const to = (lo - 16) | 0;
+    const above = lo === 0 ? hi - 1 : hi;
+    writable(to, above, 16);
+    const v = getReg(i.v, 8);
+    write64((to + 8) | 0, above, v, H);
+    const s = getReg(i.s, 8);
+    write64(to, above, s, H);
+    S[2 * RSP] = to;
+    S[2 * RSP + 1] = above;
+  };
+  run[Op.Pop2] = (i) => {
+    const lo = S[2 * RSP];
+    const hi = S[2 * RSP + 1];
+    if (lo & 15) exception(13);
+    const a = read64(lo, hi);
+    const ah = upper[0];
+    const b = read64((lo + 8) | 0, hi);
+    const bh = upper[0];
+    release(16);
+    setReg(i.v, 8, a, ah);
+    setReg(i.d, 8, b, bh);
+  };
+  run[Op.Amx] = T.run;
+  run[Op.JmpAbs] = (i) => {
+    next = i.imm;
+    nextHi = i.immHi;
+  };
   function narrow(i: Insn): (i: Insn) => void {
     const plain = run[i.op];
     if (i.vex === 0) {
@@ -2662,16 +2828,15 @@ export function createInterpreter(
     (v << 24) | ((v & 0xff00) << 8) | ((v >>> 8) & 0xff00) | (v >>> 24);
   run[Op.Movbe] = (i) => {
     const { size } = i;
-    const load = i.s === MEM;
-    const lo = address(i);
-    const hi = EH;
-    const v = load ? loadAt(lo, hi, size) : getReg(i.s, size);
+    const store = i.d === MEM;
+    const v = get(i, i.s, size);
     const vh = H;
     const r =
       size === 8 ? swapped(vh) : size === 4 ? swapped(v) : swapped(v) >>> 16;
     const rh = size === 8 ? swapped(v) : 0;
-    if (load) setReg(i.d, size, r, rh);
-    else storeAt(lo, hi, size, r, rh);
+    if (!store) return setReg(i.d, size, r, rh);
+    const lo = address(i);
+    storeAt(lo, EH, size, r, rh);
   };
   const crcs = new Int32Array(256).map((_, n) => {
     let c = n;
@@ -2681,7 +2846,7 @@ export function createInterpreter(
   run[Op.Crc32] = (i) => {
     const v = get(i, i.s, i.size);
     const vh = H;
-    let c = S[2 * i.d];
+    let c = S[wordOf(i.d)];
     for (let k = 0; k < i.size; k++)
       c = crcs[(c ^ ((k < 4 ? v : vh) >>> (8 * (k & 3)))) & 255] ^ (c >>> 8);
     setReg(i.d, 4, c, 0);
@@ -2693,8 +2858,8 @@ export function createInterpreter(
   run[Op.Andn] = (i) => {
     const v = get(i, i.s, i.size);
     const vh = H;
-    const r = ~S[2 * i.v] & v;
-    const rh = ~S[2 * i.v + 1] & vh;
+    const r = ~S[wordOf(i.v)] & v;
+    const rh = ~S[wordOf(i.v) + 1] & vh;
     setReg(i.d, i.size, r, rh);
     setFlags(plainly(i.size, r, rh));
   };
@@ -2725,8 +2890,8 @@ export function createInterpreter(
   run[Op.Bextr] = (i) => {
     let v = get(i, i.s, i.size);
     let vh = i.size === 8 ? H : 0;
-    const from = S[2 * i.v] & 255;
-    const n = (S[2 * i.v] >>> 8) & 255;
+    const from = S[wordOf(i.v)] & 255;
+    const n = (S[wordOf(i.v)] >>> 8) & 255;
     if (from >= 32) [v, vh] = [from >= 64 ? 0 : vh >>> (from - 32), 0];
     else if (from > 0)
       [v, vh] = [(v >>> from) | (vh << (32 - from)), vh >>> from];
@@ -2739,7 +2904,7 @@ export function createInterpreter(
   run[Op.Bzhi] = (i) => {
     const v = get(i, i.s, i.size);
     const vh = H;
-    const n = S[2 * i.v] & 255;
+    const n = S[wordOf(i.v)] & 255;
     const [m, mh] = lowest(n);
     const r = v & m;
     const rh = vh & mh;
@@ -2749,7 +2914,7 @@ export function createInterpreter(
   run[Op.Pdep] = run[Op.Pext] = (i) => {
     const m = get(i, i.s, i.size);
     const mh = i.size === 8 ? H : 0;
-    const v = [S[2 * i.v], S[2 * i.v + 1]];
+    const v = [S[wordOf(i.v)], S[wordOf(i.v) + 1]];
     const mask = [m, mh];
     const r = [0, 0];
     let k = 0;
@@ -2779,7 +2944,7 @@ export function createInterpreter(
     const v = get(i, i.s, i.size);
     const vh = H;
     const long = i.size === 8;
-    const n = (i.v < 0 ? i.imm : S[2 * i.v]) & (long ? 63 : 31);
+    const n = (i.v < 0 ? i.imm : S[wordOf(i.v)]) & (long ? 63 : 31);
     if (!long)
       return setReg(
         i.d,
@@ -2865,12 +3030,12 @@ export function createInterpreter(
     const which = S[2 * RAX] & features;
     writable(lo, hi, 576);
     if (which & 4) writable((lo + 576) | 0, after(lo, 576, hi), 256);
-    const more = wider(which, i.aux !== 0);
-    for (const [, , to, length] of more)
+    const others = wider(which, i.aux !== 0);
+    for (const [, , to, length] of others)
       writable((lo + to) | 0, after(lo, to, hi), length);
-    const area = new Uint8Array(identity.avx512 ? WIDE_SIZE : XSAVE_SIZE);
+    const area = new Uint8Array(areaSize);
     save(area);
-    for (const [, from, to, length] of more)
+    for (const [, from, to, length] of others)
       for (let k = 0; k < length; k++)
         write8((lo + to + k) | 0, after(lo, to + k, hi), area[from + k]);
     // (What isn't asked for stays; MXCSR is SSE's or AVX's. Compacted, it's
@@ -2891,16 +3056,16 @@ export function createInterpreter(
     if (i.aux) {
       write64(bv, bh, which, 0);
       write64((bv + 8) | 0, bh, which, 0x80000000 | 0);
-    } else write8(bv, bh, (read8(bv, bh) & ~which) | which);
+    } else write32(bv, bh, (read32(bv, bh) & ~features) | which);
   };
   run[Op.Xrstor] = (i) => {
     const lo = address(i);
     const hi = EH;
     if (lo & 63) exception(13);
     const which = S[2 * RAX] & features;
-    const area = new Uint8Array(identity.avx512 ? WIDE_SIZE : XSAVE_SIZE);
+    const area = new Uint8Array(areaSize);
     save(area);
-    const have = read8((lo + 512) | 0, after(lo, 512, hi));
+    const have = read32((lo + 512) | 0, after(lo, 512, hi));
     // (Which it was saved with says where they are, if that was compactly.)
     const layout = read64((lo + 520) | 0, after(lo, 520, hi));
     const compact = upper[0] < 0;
@@ -3166,6 +3331,8 @@ export function createInterpreter(
   }
   return {
     handler,
+    /** What multiplies AMX's tiles, if there's something quicker. */
+    hasten: T.hasten,
     zeroUppers,
     flags,
     setFlags,

@@ -43,9 +43,11 @@ if (why === Exit.Call) {
   `Call` (`syscall` or `sysenter`), `Fault` (`address` and `code` say what
   couldn't be reached) or `Exception` (`code` is its vector).
 - `registers` are rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15 and rip,
-  two 32-bit words each; `pc`, `flags`, `fsBase` and `gsBase` are numbers.
+  two 32-bit words each; `extended` has r16 to r31 the same way; `pc`, `flags`,
+  `fsBase` and `gsBase` are numbers.
 - `saveFp` and `restoreFp` have the rest as FXSAVE does (512 bytes), or XSAVE
-  (832, with AVX's upper halves; 2688, with AVX-512's registers and masks).
+  (832, with AVX's upper halves; 1088, with r16 to r31; 2688, with AVX-512's
+  registers and masks; 11008, with AMX's tiles).
 - `flush(page)` and `flushAll()` say that `translate` would say otherwise now;
   `wrote(offset)` that somebody else than the CPU wrote to a page of the
   memory that may be run.
@@ -104,6 +106,21 @@ it for everything then, and it's slower here than AVX2 is. WebAssembly has
 vectors of 16 bytes, and not all of it is compiled; to JavaScript none is.
 A program's state is 2688 bytes then: give `saveFp` and `restoreFp` as many.
 
+APX is there as well, and CPUID says so with `apx: true`: r16 to r31, for
+AVX-512's addresses too; three operands, and flags left alone; `ccmp`, `ctest`,
+`cfcmov`, `setzu`, `push2`, `pop2` and `jmpabs`. Both backends compile it.
+If you switch between programs that use it, r16 to r31 are among what's to be
+kept: give `saveFp` and `restoreFp` 1088 bytes or more.
+
+And AMX, which CPUID has with `amx: true`: tiles, and their products of bytes
+(INT8), brain floats (BF16), halves (FP16), complex ones (COMPLEX) and eighths
+(FP8); MOVRS's loads are as the others. AMX-AVX512's instructions are there, but
+CPUID doesn't say so: they're for CPUs with AVX10.2, which isn't. With
+`backend: "webassembly"` vectors multiply tiles, in a few microseconds each, or
+some ten of eighths; JavaScript takes some tens. Linux has programs ask for tiles first
+(`arch_prctl`, `ARCH_REQ_XCOMP_PERM`): that's for whoever does its calls to
+allow. A program's state is 11008 bytes then.
+
 `npm test` does each instruction, in random forms on random operands, here and
 on the CPU it runs on, and compares everything they leave; then random
 sequences of them, and a program, for either backend. On anything but x86-64 Linux with AVX2 and a
@@ -114,11 +131,21 @@ it, which `test/avx512.json` has, so that's tested on any CPU.
 `node test/avx512.js fuzz [SEED]` asks Bochs itself about random instructions
 (with nasm and GCC), `node test/avx512.js record` writes that file again.
 
+APX is compared with QEMU's CPU the same way, by `test/apx.js` and
+`test/apx.json`: `fuzz` and `record` need QEMU 11 or so and GCC. Where the two
+differ, Intel's specification says who's right (`undefinedly`, there).
+
+AMX is compared with Bochs', too (`test/amx.js`, `test/amx.json`); but
+distributions build theirs without it. To `fuzz` or `record`, configure one
+with `--enable-amx`, and have `BOCHS` say where it is. It takes bytes that have
+a sign for ones that haven't: those are compared with Intel's pseudocode.
+
 ## What there isn't
 
 - MMX's own instructions, though CPUID says they're there (glibc wants that).
-- AES, SHA, PCLMULQDQ, and AVX-512's later parts (VBMI, VNNI, FP16 and the
+- AES, SHA, PCLMULQDQ, ADX (nor APX's forms of them), and AVX-512's later parts (VBMI, VNNI, FP16 and the
   like): CPUID says they aren't there.
+- AMX's TF32 and TRANSPOSE, which are deprecated; AVX10.2.
 - 32-bit code, segments but for FS's and GS's bases, anything of ring 0. What
   the segment registers are can be read (`mov ax, cs`): `selectors` says it,
   and `limits` what `lsl` gives.

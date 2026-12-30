@@ -6,8 +6,11 @@ import type { Memory } from "./memory.js";
 import type { Interpreter } from "./interpret.js";
 import { Own, REGION } from "./generate.js";
 import type { Made } from "./generate.js";
+import { Tile } from "./amx.js";
 import type { createSse } from "./sse.js";
 import { EXIT, FUEL, PC } from "./state.js";
+import { createMultiply, createSums } from "./tmul.js";
+import type { Multiply } from "./tmul.js";
 import {
   GUEST,
   OWN,
@@ -428,6 +431,18 @@ export function createMachine(
       other: functions[name],
     });
 
+  const fused = fuses();
+  const multiplies: (Multiply | undefined)[] = [];
+  I.hasten(
+    (how, d, a, b, m, k) => {
+      // (Of floats, each sum has to be rounded once with its product.)
+      if (how >= Tile.Eighths || (how >= Tile.Brain && !fused)) return 0;
+      multiplies[how] ??= createMultiply(how, guest, own, shared, Own.Tiles);
+      return multiplies[how](d, a, b, m, k);
+    },
+    createSums(guest, own, shared, Own.Tiles),
+  );
+
   // ---------------------------------------------------- regions
 
   const free: number[] = [];
@@ -435,7 +450,7 @@ export function createMachine(
   let size = table.length;
   return {
     guest: { offset, shared },
-    fused: fuses(),
+    fused,
     relaxed: relaxes(),
     /** Enters what begins at an address, and goes on from there for as long as it can. */
     drive: instantiate(driver(shared), { guest, own, table }),

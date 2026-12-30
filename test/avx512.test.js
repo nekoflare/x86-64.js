@@ -185,6 +185,21 @@ for (const [how, options] of WAYS) {
     same(then, expected);
   });
 
+  test(`AVX-512: nothing's left of registers that are restored as 0, ${how}`, () => {
+    const { cpu, run, saved } = cpuOf(options);
+    // vpternlogd zmm17, zmm17, zmm17, 255; kxnorq k3, k3, k3: nothing's above ymm15.
+    run(
+      [0x62, 0xa3, 0x75, 0x40, 0x25, 0xc9, 255],
+      [0xc4, 0xe1, 0xe4, 0x46, 0xdb],
+    );
+    assert.equal(hex(saved().subarray(1664 + 64, 1664 + 128)), "ff".repeat(64));
+    assert.equal(hex(saved().subarray(1088 + 24, 1088 + 32)), "ff".repeat(8));
+    const area = areaOf();
+    area.fill(0, 160);
+    cpu.restoreFp(area);
+    same(saved(), area);
+  });
+
   test(`AVX-512: what AVX writes is 0 above that, whenever it was compiled, ${how}`, () => {
     // mov ecx, 40; again: vpaddd ymm1, ymm1, ymm2; paddd xmm3, xmm2; dec ecx; jnz
     const loop = [

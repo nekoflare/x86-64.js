@@ -24,6 +24,7 @@ import {
   ZHI,
   ZTEMP,
   ZUPPERS,
+  wordOf,
 } from "./state.js";
 
 /** How much of memory it's about: all of its length, or that broadcast; a half, a quarter, an eighth; movddup's; or so many bytes. */
@@ -1893,8 +1894,8 @@ export function createEvex(
     },
     extractWord: (i) => {
       load(R, i.s, 16);
-      S[2 * i.d] = U16[2 * R + (i.imm & 7)];
-      S[2 * i.d + 1] = 0;
+      S[wordOf(i.d)] = U16[2 * R + (i.imm & 7)];
+      S[wordOf(i.d) + 1] = 0;
     },
     extractOne: (i, e) => {
       const { size } = e.form;
@@ -1968,9 +1969,9 @@ export function createEvex(
       const v = x - x === 0 ? rounded(x, op & 32 ? 3 : controlOf(e)) : x;
       const signed = (op & 16) === 0;
       if ((op & 15) === 4) {
-        S[2 * i.d] = whole32(v, signed);
-        S[2 * i.d + 1] = 0;
-      } else U64[i.d] = whole64(v, signed);
+        S[wordOf(i.d)] = whole32(v, signed);
+        S[wordOf(i.d) + 1] = 0;
+      } else U64[wordOf(i.d) >> 1] = whole64(v, signed);
     },
     toHalves: (i, e) => {
       load(B, i.s, e.length);
@@ -2251,15 +2252,15 @@ export function createEvex(
       reach(i);
       return readAt(0, 4 * to + n * size, size);
     }
-    copyElement(size, to, n, 2 * i.s, 0);
+    copyElement(size, to, n, wordOf(i.s), 0);
   }
   function toGeneral(i: Insn, from: number, size: number): void {
     if (i.d === MEM) {
       reach(i);
       return writeAt(0, 4 * from, size);
     }
-    S[2 * i.d] = S[from];
-    S[2 * i.d + 1] = size === 8 ? S[from + 1] : 0;
+    S[wordOf(i.d)] = S[from];
+    S[wordOf(i.d) + 1] = size === 8 ? S[from + 1] : 0;
   }
   /** The other operand, of one number: memory only if the mask has it. */
   function operandOf(i: Insn, size: number): void {
@@ -2369,11 +2370,12 @@ export function createEvex(
           writeAt(0, 4 * R, size);
         };
       case Mask.FromGeneral:
-        return () => setMask(d, S[2 * s] & lowest, S[2 * s + 1] & highest);
+        return () =>
+          setMask(d, S[wordOf(s)] & lowest, S[wordOf(s) + 1] & highest);
       case Mask.ToGeneral:
         return () => {
-          S[2 * d] = k(s, 0) & lowest;
-          S[2 * d + 1] = k(s, 1) & highest;
+          S[wordOf(d)] = k(s, 0) & lowest;
+          S[wordOf(d) + 1] = k(s, 1) & highest;
         };
       case Mask.OrTest:
         return () => {

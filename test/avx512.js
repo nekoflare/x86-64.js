@@ -804,15 +804,16 @@ function machine(options) {
   return { cpu, u8: new Uint8Array(memory.buffer) };
 }
 const machines = new Map();
-/** What cases become here; each on a CPU of its own, that's told nothing of AVX-512's state, if `fresh`. */
-export function here(cases, options = {}, fresh = false) {
+/** What cases become here; each on a CPU of its own, that's told nothing of AVX-512's state, if `fresh`; with r16-r31 instead of the first 16 if `raised`. */
+export function here(cases, options = {}, fresh = false, raised = false) {
   if (fresh) return cases.flatMap((t) => run([t], machine(options), 832));
   // (It takes a while to make one.)
   const key = JSON.stringify(options);
   if (!machines.has(key)) machines.set(key, machine(options));
-  return run(cases, machines.get(key), 2688);
+  return run(cases, machines.get(key), 2688, raised);
 }
-function run(cases, { cpu, u8 }, told) {
+function run(cases, { cpu, u8 }, told, raised = false) {
+  const general = raised ? cpu.extended : cpu.registers;
   const area = new Uint8Array(2688);
   /** The two halves of a case's memory. */
   const halves = (t) =>
@@ -838,7 +839,6 @@ function run(cases, { cpu, u8 }, told) {
     halves(t).forEach((to, n) =>
       u8.set(t.subarray(AT.memory + 512 * n, AT.memory + 512 * (n + 1)), to),
     );
-    for (let i = 0; i < 32; i++) cpu.registers[i] = v.getInt32(4 * i, true);
     cpu.pc = CODE;
     cpu.flags = v.getUint32(AT.rflags, true);
     area.fill(0);
@@ -851,9 +851,12 @@ function run(cases, { cpu, u8 }, told) {
         area.set(t.subarray(at, at + size), to);
       }
     cpu.restoreFp(area.subarray(0, told));
+    // (Where they aren't there's something else.)
+    if (raised) cpu.registers.fill(0x5a5a5a5a, 0, 32);
+    for (let i = 0; i < 32; i++) general[i] = v.getInt32(4 * i, true);
     let steps = 0;
     const why = cpu.run(() => ++steps > 50);
-    for (let i = 0; i < 32; i++) v.setInt32(4 * i, cpu.registers[i], true);
+    for (let i = 0; i < 32; i++) v.setInt32(4 * i, general[i], true);
     v.setBigUint64(AT.rip, BigInt(cpu.pc), true);
     v.setUint32(AT.rflags, cpu.flags, true);
     const vector =

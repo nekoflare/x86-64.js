@@ -47,6 +47,11 @@ export type Block = {
 /** The flags an instruction reads; those it always writes. */
 export function reads(i: Insn): number {
   switch (i.op) {
+    case Op.Ccmp:
+      // (Parity's two are always so, and never.)
+      return i.aux >> 1 === Cc.P >> 1 ? 0 : conditionReads(i.aux);
+    case Op.Cfcmov:
+      return conditionReads(i.aux);
     case Op.Alu:
       return i.aux === Alu.Adc || i.aux === Alu.Sbb ? CF : 0;
     case Op.Jcc:
@@ -90,7 +95,9 @@ function conditionReads(cc: number): number {
   return SF | OF | ZF;
 }
 export function writes(i: Insn): number {
+  if (i.apx !== null && i.apx.quiet) return 0;
   switch (i.op) {
+    case Op.Ccmp:
     case Op.Alu:
     case Op.Test:
     case Op.Neg:
@@ -153,6 +160,7 @@ export function ends(i: Insn): boolean {
     case Op.Syscall:
     case Op.Sysenter:
     case Op.Trap:
+    case Op.JmpAbs:
       return true;
   }
   return false;
@@ -185,6 +193,7 @@ export const stops = (i: Insn): boolean =>
   i.op === Op.Syscall ||
   i.op === Op.Sysenter ||
   i.op === Op.Trap ||
+  i.op === Op.JmpAbs ||
   i.op === Op.Invalid;
 /** Whether where it goes is only known when it does. */
 export const goesOut = (i: Insn): boolean =>

@@ -38,7 +38,8 @@ import {
   Shift,
   ZF,
 } from "./insn.js";
-import type { Insn } from "./insn.js";
+import type { Apx, Insn } from "./insn.js";
+import { Tile } from "./amx.js";
 import { Mask, bytesOf } from "./evex.js";
 import { EDGE, PAGE } from "./memory.js";
 import { upperImmediate } from "./sse.js";
@@ -70,6 +71,8 @@ import {
   ZHI,
   ZTEMP,
   ZUPPERS,
+  GTEMP,
+  wordOf,
 } from "./state.js";
 import { GUEST, OWN, Sat, Type, V, W, assemble, createCode } from "./wasm.js";
 import type { Import, Label, Signature } from "./wasm.js";
@@ -82,6 +85,8 @@ export const enum Own {
   Wide = 4 * (XMM + 4 * ZTEMP),
   /** Which region was entered last. */
   Last = 4 * WORDS,
+  /** 18 KiB for tmul.ts. */
+  Tiles = 1 << 17,
   /** How often each region is still entered before it's looked at again. */
   Left = 1 << 18,
   /** What was entered last: addresses, and regions' numbers. */
@@ -411,6 +416,7 @@ const UNSEEN = 8;
 /** Whether it's about vectors, and which of those it changes, if any. */
 const ofVectors = (i: Insn): boolean => i.op >= Op.XMov && i.op <= Op.VZero;
 function changesGeneral(i: Insn): boolean {
+  if (i.op === Op.Amx) return false;
   if (!ofVectors(i)) return true;
   switch (i.op) {
     case Op.XToG:
@@ -432,6 +438,8 @@ function changesVectors(i: Insn): number {
     case Op.VZero:
     case Op.Evex:
       return -1;
+    case Op.Amx:
+      return i.aux >= Tile.Row ? -1 : 0;
   }
   if (!ofVectors(i)) return 0;
   if (i.op === Op.VGather) return both(i.d) | both(i.v);
@@ -478,7 +486,11 @@ export function generate(
   const [a8, b8, r8] = [c.local(I64), c.local(I64), c.local(I64)];
   const [a4, b4, r4] = [c.local(I32), c.local(I32), c.local(I32)];
   const [ax, bx] = [c.local(F64), c.local(F64)];
-  const general = Array.from({ length: 16 }, () => c.local(I64));
+  const locals: number[] = [];
+  /** The local a register is in. */
+  const general = (r: number): number => (locals[r] ??= c.local(I64));
+  /** Its bit; none for the one that only APX's forms have, while they're done. */
+  const bitOf = (r: number): number => (r < 32 ? 1 << r : 0);
   const vectors: number[] = [];
 
   const imports: Import[] = [];
@@ -527,9 +539,10 @@ export function generate(
   // ---------------------------------------------------- registers
 
   const get = (r: number): void => {
-    used |= 1 << r;
-    asks |= (1 << r) & ~sets;
-    from(general[r]);
+    const bit = bitOf(r);
+    used |= bit;
+    asks |= bit & ~sets;
+    from(general(r));
   };
   const get4 = (r: number): void => {
     get(r);
@@ -537,10 +550,10 @@ export function generate(
   };
   /** What's on the stack is a register's now: whether its upper half is known to be 0, and how much more it is than before, if that's known. */
   function set(r: number, small: boolean, by: number | null = null): void {
-    const bit = 1 << r;
+    const bit = bitOf(r);
     bytes &= ~bit;
-    if (measuring) log.push({ is: "set", r, by });
-    c.set(general[r]);
+    if (measuring && bit !== 0) log.push({ is: "set", r, by });
+    c.set(general(r));
     used |= bit;
     dirty |= bit;
     sets |= bit;
@@ -576,14 +589,14 @@ export function generate(
     i64(size === 2 ? ~65535 : high ? ~0xff00 : ~255, -1);
     op(W.I64And);
     op(W.I64Or);
-    set(to, ((zero >> to) & 1) !== 0);
-    if (size === 1 && !high) bytes |= 1 << r;
+    set(to, (zero & bitOf(to)) !== 0);
+    if (size === 1 && !high) bytes |= bitOf(r);
   }
   /** A register, as an operand of a size: clean above that, but of 4 bytes and more. */
   function register(r: number, size: number): void {
     if (size === 8) return get(r);
     const high = r >= HIGH && size === 1;
-    if (size === 1 && !high && (bytes >> r) & 1) return from(byteOf(r));
+    if (size === 1 && !high && bytes & bitOf(r)) return from(byteOf(r));
     get4(high ? r - HIGH : r);
     if (size === 4) return;
     if (high) {
@@ -825,8 +838,9 @@ export function generate(
   };
   /** Puts registers into the state. */
   function deliver(which: number, vwhich: number): void {
-    for (let r = 0; r < 16; r++)
-      if ((which >> r) & 1) store(W.I64Store, 2 * r, () => from(general[r]));
+    for (let r = 0; r < 32; r++)
+      if ((which >> r) & 1)
+        store(W.I64Store, wordOf(r), () => from(general(r)));
     for (let r = 0; r < 16; r++) {
       if ((vwhich >> r) & 1) storeV(r, () => from(slot(r)));
       if ((vwhich >>> (r + 16)) & 1)
@@ -939,10 +953,10 @@ export function generate(
     op(W.Return);
     c.close();
     if (changesGeneral(insn)) {
-      for (let r = 0; r < 16; r++)
+      for (let r = 0; r < 32; r++)
         if (!measuring && (used >> r) & 1) {
-          load(W.I64Load, 2 * r);
-          c.set(general[r]);
+          load(W.I64Load, wordOf(r));
+          c.set(general(r));
         }
       sets = -1;
       zero = 0;
@@ -1475,7 +1489,7 @@ export function generate(
         const key =
           base === RIP
             ? 65536 + (e.disp >> 12)
-            : -1 - (base + 1 + 32 * (index + 1 + 32 * (index < 0 ? 0 : scale)));
+            : -1 - (base + 1 + 64 * (index + 1 + 64 * (index < 0 ? 0 : scale)));
         if (base === RIP && (e.disp & (PAGE - 1)) + e.size > PAGE) continue;
         let o = open.get(key);
         if (o !== undefined) {
@@ -1812,8 +1826,7 @@ export function generate(
   }
   /** Whether an operand's upper half is known to be 0. */
   const small = (i: Insn, what: number, size: number): boolean =>
-    size < 8 ||
-    (what === IMM ? i.immHi === 0 : what < 16 && ((zero >> what) & 1) !== 0);
+    size < 8 || (what === IMM ? i.immHi === 0 : (zero & bitOf(what)) !== 0);
 
   // ---------------------------------------------------- flags
 
@@ -1889,26 +1902,29 @@ export function generate(
     if (flags.at === "packed") return;
     if (flags.at === "state") loadFlags();
     else if (flags.at === "floats") packed();
-    else {
-      let some = false;
-      for (const [bit, cc, by] of [
-        [CF, Cc.B, 0],
-        [PF, Cc.P, 2],
-        [ZF, Cc.E, 6],
-        [SF, Cc.S, 7],
-        [OF, Cc.O, 11],
-      ]) {
-        if (!(b.liveIn & bit)) continue;
-        condition(cc);
-        if (by > 0) {
-          i32(by);
-          op(W.I32Shl);
-        }
-        if (some) op(W.I32Or);
-        some = true;
-      }
-    }
+    else packing(b.liveIn);
     c.set(a4);
+  }
+  /** Those of the flags that are asked for (AF isn't one there may be), packed, on the stack. */
+  function packing(which: number): void {
+    let some = false;
+    for (const [bit, cc, by] of [
+      [CF, Cc.B, 0],
+      [PF, Cc.P, 2],
+      [ZF, Cc.E, 6],
+      [SF, Cc.S, 7],
+      [OF, Cc.O, 11],
+    ]) {
+      if (!(which & bit)) continue;
+      condition(cc);
+      if (by > 0) {
+        i32(by);
+        op(W.I32Shl);
+      }
+      if (some) op(W.I32Or);
+      some = true;
+    }
+    if (!some) i32(0);
   }
   /** The state's, packed, on the stack. */
   function loadFlags(): void {
@@ -2393,18 +2409,18 @@ export function generate(
     if (size === 1) op(W.I32Extend8S);
     else if (size === 2) op(W.I32Extend16S);
   };
-  function shift(i: Insn): void {
+  /** (False: the interpreter has to.) */
+  function shift(i: Insn): boolean {
     const { size, aux: how } = i;
     const long = size === 8;
     const bits = 8 * size;
     const by = i.s === IMM;
     const n = i.imm;
     const rotates = how < Shift.Shl;
-    if (how === Shift.Rcl || how === Shift.Rcr || (by && n === 0))
-      return perform();
+    if (how === Shift.Rcl || how === Shift.Rcr || (by && n === 0)) return false;
     // (A count that's found out may be 0, which leaves the flags.)
-    if (live !== 0 && (rotates || !by)) return perform();
-    if (rotates && size < 4 && !by) return perform();
+    if (live !== 0 && (rotates || !by)) return false;
+    if (rotates && size < 4 && !by) return false;
     const pick = (l: W, s: W): void => op(long ? l : s);
     const known = i.d !== MEM && small(i, i.d, size);
     const [a, back] =
@@ -2495,7 +2511,10 @@ export function generate(
       flags = { at: "came", kind: Kind.Shift, size, plain: true, late: false };
     }
     const v = (): void => from(r);
-    if (back !== null) return back(v);
+    if (back !== null) {
+      back(v);
+      return true;
+    }
     v();
     const less = how === Shift.Shr || how === Shift.Sar;
     setSized(
@@ -2503,16 +2522,16 @@ export function generate(
       size,
       long && less && (known || (how === Shift.Shr && by && n >= 32)),
     );
+    return true;
   }
   /** shld and shrd: a shifted, bits of b coming in. */
-  function double(i: Insn): void {
+  function double(i: Insn): boolean {
     const { size } = i;
     const long = size === 8;
     const n = i.imm;
     const byCount = i.aux !== 0;
-    if (size === 2 || (!byCount && n === 0)) return perform();
-    if (live !== 0 && (byCount || (live & ~(SF | ZF | PF)) !== 0))
-      return perform();
+    if (size === 2 || (!byCount && n === 0)) return false;
+    if (live !== 0 && (byCount || (live & ~(SF | ZF | PF)) !== 0)) return false;
     const pick = (l: W, s: W): void => op(long ? l : s);
     const [a, back] =
       i.d === MEM ? change(i, size) : [value(i, i.d, size), null];
@@ -2539,9 +2558,13 @@ export function generate(
     pick(W.I64Or, W.I32Or);
     logic(size);
     const r = keep(long ? I64 : I32);
-    if (back !== null) return back(() => from(r));
+    if (back !== null) {
+      back(() => from(r));
+      return true;
+    }
     from(r);
     setSized(i.d, size);
+    return true;
   }
   function bit(i: Insn): void {
     // (What's done with memory by a register is far off; and only CF changes.)
@@ -4542,7 +4565,33 @@ export function generate(
         i32(~which);
         op(W.I32And);
       });
-    } else if (!integral(i)) perform();
+    } else if (!(i.apx === null ? integral(i) : extendedly(i, i.apx)))
+      perform();
+  }
+
+  /**
+   * APX's forms: with a destination of its own, it's done in a local that's no
+   * register's. If flags are to stay, it's done as if nobody asked for any:
+   * those there are stay where they are then.
+   */
+  function extendedly(i: Insn, { to, quiet }: Apx): boolean {
+    const { size } = i;
+    const was = { flags, live };
+    if (quiet) live = 0;
+    if (to >= 0) {
+      value(i, i.d, size)();
+      if (size < 8) op(W.I64ExtendI32U);
+      set(GTEMP, false);
+    }
+    const done = integral({ ...i, apx: null, d: to < 0 ? i.d : GTEMP });
+    if (quiet) ({ flags, live } = was);
+    if (!done) return false;
+    if (to >= 0) {
+      register(GTEMP, size);
+      if (size < 8) op(W.I64ExtendI32U);
+      set(to, size < 8);
+    }
+    return true;
   }
 
   function push(v: Value): void {
@@ -4846,12 +4895,10 @@ export function generate(
         divide(i);
         return true;
       case Op.Shift:
-        shift(i);
-        return true;
+        return shift(i);
       case Op.Shld:
       case Op.Shrd:
-        double(i);
-        return true;
+        return double(i);
       case Op.Shiftx: {
         const a = value(i, i.s, size);
         a();
@@ -5100,6 +5147,76 @@ export function generate(
           from(t);
           setSized(i.d, 1, false, null, true);
         }
+        return true;
+      }
+      case Op.Ccmp: {
+        if (live & AF) return false;
+        const [a, b] = [value(i, i.d, size), value(i, i.s, size)];
+        if (live === 0) {
+          flags = { at: "nowhere" };
+          return true;
+        }
+        // (Parity's two are always so, and never.)
+        if (i.aux >> 1 === Cc.P >> 1) i32(i.aux === Cc.P ? 1 : 0);
+        else condition(i.aux);
+        const so = keep(I32);
+        if (i.v) {
+          a();
+          b();
+          pick(W.I64And, W.I32And);
+          logic(size, true);
+          op(W.Drop);
+        } else compare(size, a, b);
+        packing(live);
+        i32(i.rep);
+        from(so);
+        op(W.Select);
+        pack();
+        return true;
+      }
+      case Op.Cfcmov: {
+        // (What memory there is is only touched if it's so.)
+        if (i.d === MEM || i.s === MEM) return false;
+        register(i.s, size);
+        if (i.v >= 0) register(i.v, size);
+        else if (long) i64(0, 0);
+        else i32(0);
+        condition(i.aux);
+        op(W.Select);
+        if (!long) op(W.I64ExtendI32U);
+        set(i.d, !long);
+        return true;
+      }
+      case Op.Push2: {
+        get4(RSP);
+        i32(15);
+        op(W.I32And);
+        giveUpIf();
+        put(based(RSP, -8), 8, () => get(i.v));
+        put(based(RSP, -16), 8, () => get(i.s));
+        get(RSP);
+        i64(-16, -1);
+        op(W.I64Add);
+        set(RSP, true, -16);
+        return true;
+      }
+      case Op.Pop2: {
+        get4(RSP);
+        i32(15);
+        op(W.I32And);
+        giveUpIf();
+        fetch(based(RSP, 0), 8);
+        const a = keep(I64);
+        fetch(based(RSP, 8), 8);
+        const b = keep(I64);
+        get(RSP);
+        i64(16, 0);
+        op(W.I64Add);
+        set(RSP, true, 16);
+        from(a);
+        set(i.v, false);
+        from(b);
+        set(i.d, false);
         return true;
       }
       case Op.Cmov: {
@@ -5799,11 +5916,12 @@ export function generate(
     c.set(a4);
   }
   const { needs, vneeds } = about.get(first)!;
-  for (let r = 0; r < 16; r++) {
+  for (let r = 0; r < 32; r++)
     if ((needs >> r) & 1) {
-      load(W.I64Load, 2 * r);
-      c.set(general[r]);
+      load(W.I64Load, wordOf(r));
+      c.set(general(r));
     }
+  for (let r = 0; r < 16; r++) {
     for (const x of [r, r + UPPER_HALF])
       if (vneeds & vbit(x)) {
         loadV(x);

@@ -13,6 +13,7 @@ import type { Translate } from "./memory.js";
 import { createSse } from "./sse.js";
 import {
   ADDRESS,
+  EGPR,
   CODE,
   ERROR,
   EXIT,
@@ -65,6 +66,17 @@ export type Options = {
    * with that, as glibc does, had better not be told.
    */
   avx512?: boolean;
+  /**
+   * Whether CPUID says there's APX: r16-r31, which `extended` has, three
+   * operands, and the conditional instructions. It's there whatever it says;
+   * who switches between programs that use it has to keep those registers.
+   */
+  apx?: boolean;
+  /**
+   * Whether CPUID says there's AMX: tiles, and matrices of bytes, of brain
+   * floats, and of halves (complex ones, too). It's there whatever it says.
+   */
+  amx?: boolean;
   /**
    * What programs read of the segment registers (`mov ax, cs`), those that
    * aren't said being as Linux has them. They're of no other use here.
@@ -165,6 +177,8 @@ export function createX86(options: Options) {
       vendor: options.vendor ?? "GenuineIntel",
       name: options.name ?? "x86-64.js",
       avx512: options.avx512 ?? false,
+      apx: options.apx ?? false,
+      amx: options.amx ?? false,
       // (What's compiled already takes no care of those.)
       widened: () => translator.forgetAll(),
       cs: selectors[1],
@@ -380,6 +394,8 @@ export function createX86(options: Options) {
   return {
     /** rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15 and rip: two words each, the lower first. */
     registers: S.subarray(0, PC + 2),
+    /** APX's r16-r31, the same way. */
+    extended: S.subarray(EGPR, EGPR + 32),
     run,
     reset,
     /** What stopped it (Exit says of what): a number, an error code, an address. */
@@ -416,7 +432,7 @@ export function createX86(options: Options) {
     set gsBase(v: number) {
       setReg(GS_BASE, v);
     },
-    /** The FPU's and the vectors' registers, as FXSAVE64 has them (512 bytes, without the upper halves of AVX's), or XSAVE (832; or 2688, with AVX-512's). */
+    /** The FPU's and the vectors' registers, as FXSAVE64 has them (512 bytes, without the upper halves of AVX's), or XSAVE (832; 1088, with APX's; 2688, with AVX-512's; or 11008, with AMX's). */
     saveFp: (area: Uint8Array): void => I.save(area),
     restoreFp: (area: Uint8Array): void => I.restore(area),
     /** What translate said of a page (its number), or of all, isn't so any more. */

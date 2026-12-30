@@ -6,8 +6,9 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
-/** A case's bytes: struct test, in kernel.c. */
+/** A case's bytes: struct test, in kernel.c; and with AMX's tiles. */
 export const SIZE = 3584;
+export const TILED = 12288;
 export const CODE = 0x10000000;
 export const DATA = 0x20000000;
 /** Where a case's memory ends: there's nothing after it. */
@@ -27,6 +28,7 @@ export const AT = {
   code: 272,
   zmm: 512,
   memory: 2560,
+  tiles: 3584,
 };
 const NAMES = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
   .split(" ")
@@ -87,17 +89,21 @@ function entry() {
 }
 
 const SHARE = "/usr/share/bochs";
-const TOOLS = ["bochs", "nasm", "gcc", "ld", "objcopy", "script"];
-let dir = null;
-/** Builds what's on the disk but the cases: false if there's something missing. */
-function build() {
-  if (dir !== null) return dir !== "";
-  dir = "";
+/** Which Bochs: AMX is only in one that was built with `--enable-amx`, which distributions' may not be. */
+const BOCHS = process.env.BOCHS ?? "bochs";
+const TOOLS = [BOCHS, "nasm", "gcc", "ld", "objcopy", "script"];
+const dirs = new Map();
+/** Builds what's on the disk but the cases: "" if there's something missing. */
+function build(tiled) {
+  if (!dirs.has(tiled)) dirs.set(tiled, built(tiled));
+  return dirs.get(tiled);
+}
+function built(tiled) {
   const there = (name) =>
     spawnSync("sh", ["-c", `command -v ${name}`]).status === 0;
-  if (process.arch !== "x64" || process.platform !== "linux") return false;
+  if (process.arch !== "x64" || process.platform !== "linux") return "";
   if (!TOOLS.every(there) || !fs.existsSync(`${SHARE}/BIOS-bochs-latest`))
-    return false;
+    return "";
   const to = fs.mkdtempSync(`${tmpdir()}/x86-64-bochs-`);
   process.on("exit", () => fs.rmSync(to, { recursive: true, force: true }));
   const from = fileURLToPath(new URL(".", import.meta.url));
@@ -111,6 +117,7 @@ function build() {
       " ",
     ),
     ..."-fno-stack-protector -fno-asynchronous-unwind-tables -c".split(" "),
+    ...(tiled ? ["-DTILES"] : []),
     `${from}kernel.c`,
     "entry.s",
   );
@@ -119,14 +126,16 @@ function build() {
   const bss = "--set-section-flags=.bss=alloc,load,contents";
   run("objcopy", "-O", "binary", bss, "kernel.elf", "kernel.bin");
   run("gcc", "-shared", "-fPIC", "-O1", `${from}align.c`, "-o", "align.so");
-  dir = to;
-  return true;
+  return to;
 }
 
 let runs = 0;
-/** What cases (SIZE bytes each) become on Bochs' CPU; null if there's no Bochs. */
-export function bochs(cases, model = "corei7_skylake_x") {
-  if (!build()) return null;
+/** What cases (SIZE bytes each, or TILED if it's a CPU with AMX) become on Bochs' CPU; null if there's no Bochs. */
+export function bochs(cases, model = "corei7_skylake_x", features = "") {
+  const tiled = model === "sapphire_rapids";
+  const SIZE = tiled ? TILED : 3584;
+  const dir = build(tiled);
+  if (dir === "") return null;
   const COUNT = 2048 * 512;
   const image = `${dir}/disk-${runs}`;
   const settings = `${dir}/settings-${runs}`;
@@ -154,7 +163,7 @@ export function bochs(cases, model = "corei7_skylake_x") {
       "ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14",
       `ata0-master: type=disk, path=${image}, mode=flat`,
       "boot: disk",
-      `cpu: model=${model}, count=1, ips=500000000, reset_on_triple_fault=0`,
+      `cpu: model=${model}, count=1, ips=500000000, reset_on_triple_fault=0${features && `, add_features="${features}"`}`,
       "clock: sync=none",
       "display_library: term",
       `log: ${log}`,
@@ -165,7 +174,7 @@ export function bochs(cases, model = "corei7_skylake_x") {
     ].join("\n"),
   );
   // (It wants a terminal, of some size.)
-  const command = `stty rows 50 cols 132; LD_PRELOAD=${dir}/align.so bochs -q -f ${settings}`;
+  const command = `stty rows 50 cols 132; LD_PRELOAD=${dir}/align.so ${BOCHS} -q -f ${settings}`;
   const r = spawnSync("script", ["-qec", command, "/dev/null"], {
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 100000,
