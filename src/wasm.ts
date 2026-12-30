@@ -138,6 +138,8 @@ export const enum Sat {
 /** Those of vectors, after 0xfd. */
 export const enum V {
   Load = 0,
+  Load32Splat = 9,
+  Load64Splat = 10,
   Store = 11,
   Const = 12,
   Shuffle = 13,
@@ -223,6 +225,7 @@ export const enum V {
   I32x4ExtaddU = 127,
   I16x8Abs = 128,
   I16x8Q15mulr = 130,
+  I16x8Bitmask = 132,
   I16x8NarrowS = 133,
   I16x8NarrowU = 134,
   I16x8ExtendLowS = 135,

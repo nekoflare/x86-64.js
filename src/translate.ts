@@ -17,7 +17,15 @@
 //
 // Its addresses are relative to the page it's on, so that it does for
 // whatever address (and process) the page is mapped at.
-import { ends, goesOut, onlyOne, reads, stops, writes } from "./blocks.js";
+import {
+  ends,
+  goesOut,
+  onlyOne,
+  reads,
+  stops,
+  vexWrites,
+  writes,
+} from "./blocks.js";
 import type { Block } from "./blocks.js";
 import { generate as generateWasm } from "./generate.js";
 import { holds, pack } from "./flags.js";
@@ -71,7 +79,9 @@ import {
   UPPER,
   UPPERS,
   UPPER_HALF,
+  WIDE,
   XMM,
+  ZUPPERS,
 } from "./state.js";
 
 export type Region = {
@@ -391,6 +401,11 @@ export function createTranslator(
     for (const b of blocks.values())
       s += `${b.start}:${b.insns.length}:${b.next.join()};`;
     return s;
+  }
+  function forgetAll(): void {
+    for (const there of regions.values()) for (const r of there) end(r);
+    regions.clear();
+    forgetEntries();
   }
   function forget(frame: number): void {
     const there = regions.get(frame);
@@ -773,6 +788,18 @@ export function createTranslator(
     return region;
   }
 
+  /** Whether there may be anything above 32 bytes of the first 16 vector registers, or come to be. */
+  function isWide(order: Block[]): boolean {
+    if (
+      S[WIDE] === 0 &&
+      order.some((b) => b.insns.some(({ i }) => i.op === Op.Evex))
+    ) {
+      // (What's compiled already takes no care of what this may write.)
+      S[WIDE] = 1;
+      forgetAll();
+    }
+    return S[WIDE] !== 0;
+  }
   /** Compiles what was found to WebAssembly: its number, and what there's to do where it's left to the interpreter. */
   function assembled(
     on: Machine,
@@ -788,6 +815,7 @@ export function createTranslator(
       forgetEntries();
     }
     const made = generateWasm(
+      isWide(order),
       entry,
       roots,
       order,
@@ -857,6 +885,7 @@ export function createTranslator(
   } {
     const first = roots[0];
     const base = entry & -PAGE;
+    const careful = isWide(order);
     /** An address of the region's, as it's worked out when it runs. */
     const code = (pc: number): string => {
       const k = (pc - base) | 0;
@@ -2402,6 +2431,7 @@ export function createTranslator(
         }
         case Op.VZero: {
           say(`if(S[${UPPERS}]!==0)zu();`);
+          if (careful) say(`S[${ZUPPERS}]=0;`);
           known.clear();
           if (i.aux) say(`S.fill(0,${XMM},${XMM + 64});`);
           return true;
@@ -2715,7 +2745,9 @@ export function createTranslator(
         return perform();
       if (often(i) && onlyOne(i)) return perform();
       if (i.vex === 0) return plain(i);
-      if (!vexed(i)) perform();
+      if (!vexed(i)) return perform();
+      const vectors = careful ? vexWrites(i) : 0;
+      if (vectors !== 0) say(`S[${ZUPPERS}]&=${~vectors};`);
     }
     function plain(i: Insn): void {
       const { size } = i;
@@ -3723,5 +3755,5 @@ export function createTranslator(
     };
   }
 
-  return { enter, compile, forget, forgetEntries, fits };
+  return { enter, compile, forget, forgetAll, forgetEntries, fits };
 }

@@ -81,6 +81,8 @@ export function createSse(S: Int32Array): {
     long: boolean,
   ) => void;
   toHalves: (to: number, s: number, imm: number) => void;
+  /** A half of a float, as a float's bits. */
+  fromHalf: (v: number) => number;
   F: Float32Array;
   D: Float64Array;
 } {
@@ -1292,7 +1294,7 @@ export function createSse(S: Int32Array): {
       }
   }
 
-  return { run, all, fma, singles, toHalves, F, D };
+  return { run, all, fma, singles, toHalves, fromHalf, F, D };
 }
 
 /** The upper word of two unsigned words' product, whose lower one is `lo`: a double is off by less than half of 2^32. */

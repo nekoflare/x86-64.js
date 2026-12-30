@@ -45,7 +45,7 @@ if (why === Exit.Call) {
 - `registers` are rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15 and rip,
   two 32-bit words each; `pc`, `flags`, `fsBase` and `gsBase` are numbers.
 - `saveFp` and `restoreFp` have the rest as FXSAVE does (512 bytes), or XSAVE
-  (832, with AVX's upper halves).
+  (832, with AVX's upper halves; 2688, with AVX-512's registers and masks).
 - `flush(page)` and `flushAll()` say that `translate` would say otherwise now;
   `wrote(offset)` that somebody else than the CPU wrote to a page of the
   memory that may be run.
@@ -98,20 +98,33 @@ F16C, BMI1 and BMI2, POPCNT, LZCNT, MOVBE, CMPXCHG16B, XSAVE; and CPUID says
 so. Its vendor is `GenuineIntel` unless you say (glibc takes a CPU of a vendor
 it doesn't know for less than it is), its name `x86-64.js`.
 
+And what x86-64-v4 adds: AVX-512 F, VL, BW, DQ and CD. It's always there, but
+CPUID only says so with `avx512: true`: programs that look, as glibc does, use
+it for everything then, and it's slower here than AVX2 is. WebAssembly has
+vectors of 16 bytes, and not all of it is compiled; to JavaScript none is.
+A program's state is 2688 bytes then: give `saveFp` and `restoreFp` as many.
+
 `npm test` does each instruction, in random forms on random operands, here and
 on the CPU it runs on, and compares everything they leave; then random
 sequences of them, and a program, for either backend. On anything but x86-64 Linux with AVX2 and a
 C compiler those are skipped.
 
+AVX-512 is compared with what [Bochs](https://bochs.sourceforge.io) makes of
+it, which `test/avx512.json` has, so that's tested on any CPU.
+`node test/avx512.js fuzz [SEED]` asks Bochs itself about random instructions
+(with nasm and GCC), `node test/avx512.js record` writes that file again.
+
 ## What there isn't
 
 - MMX's own instructions, though CPUID says they're there (glibc wants that).
-- AVX-512, AES, SHA, PCLMULQDQ: CPUID says they aren't there.
+- AES, SHA, PCLMULQDQ, and AVX-512's later parts (VBMI, VNNI, FP16 and the
+  like): CPUID says they aren't there.
 - 32-bit code, segments but for FS's and GS's bases, anything of ring 0. What
   the segment registers are can be read (`mov ax, cs`): `selectors` says it,
   and `limits` what `lsl` gives.
-- Rounding of SSE's and AVX's arithmetic any other way than to the nearest
-  (conversions to integers round as MXCSR says), and MXCSR's flags but for the
+- Rounding of SSE's and AVX's arithmetic any other way than to the nearest,
+  nor if an instruction of AVX-512's says so itself
+  (conversions to integers round as they or MXCSR say), and MXCSR's flags but for the
   invalid operation's and the division by zero's.
 - The x87's flags for what's inexact, denormal or too small; its sines and the
   like are a double's. `rcpps` and `rsqrtps` are nearer than a CPU's.

@@ -1,6 +1,8 @@
 // Bytes to instructions: 64-bit mode, x86-64-v3 (SSE4.2, AVX2, FMA, F16C,
-// BMI2 and what else goes with those; no EVEX). What isn't there decodes to
+// BMI2 and what else goes with those), and EVEX's of x86-64-v4 (AVX-512: F, VL,
+// BW, DQ, CD), which evex.ts has a table of. What isn't there decodes to
 // Op.Invalid, which is #UD.
+import { Mask, bytesOf, formOf } from "./evex.js";
 import { Alu, HIGH, IMM, MEM, Op, RIP, Shift } from "./insn.js";
 import type { Insn } from "./insn.js";
 import { Sse, Whole } from "./sseops.js";
@@ -207,6 +209,7 @@ export function decode(
     second: -1,
     strays: 0,
     targets: null,
+    evex: null,
     mask: null,
   };
   let wide = false;
@@ -252,6 +255,8 @@ export function decode(
   if (c === 0x0f) twoByte(i, wide, v);
   else if (c === 0xc4 || c === 0xc5) {
     if (!wide && !lock && i.rep === 0 && rex === 0) vex(i, c);
+  } else if (c === 0x62) {
+    if (!wide && !lock && i.rep === 0 && rex === 0) evex(i);
   } else oneByte(i, c, v, wide);
   i.len = p - at;
   // (Only what writes memory may be locked.)
@@ -1269,6 +1274,7 @@ function vex(i: Insn, c: number): void {
   const long = (more & 4) !== 0;
   const prefix = more & 3;
   i.vex = long ? 2 : 1;
+  if (masks(i, map, prefix, other, long)) return;
   i.rep = prefix === 2 ? 3 : prefix === 3 ? 2 : 0;
   if (map === 1) {
     if (b[p] === 0x77) {
@@ -1594,4 +1600,150 @@ function only3a(
       );
   }
   return false;
+}
+
+// ---------------------------------------------------- AVX-512
+
+/** Those of two mask registers, by opcode - 0x41, which are L's; and how many bytes they're about, by prefix and W. */
+const MASKS: { [opcode: number]: Mask } = {
+  0x41: Mask.And,
+  0x42: Mask.Andn,
+  0x45: Mask.Or,
+  0x46: Mask.Xnor,
+  0x47: Mask.Xor,
+  0x4a: Mask.Add,
+  0x4b: Mask.Unpack,
+};
+/** Of mask registers, which are VEX's: whether it was one. */
+function masks(
+  i: Insn,
+  map: number,
+  prefix: number,
+  other: number,
+  long: boolean,
+): boolean {
+  const c = b[p];
+  const wide = rex & 8 ? 1 : 0;
+  const of = (what: Mask, size: number, d: number, s: number): true => {
+    // (There are only 8 of them, so there's nothing for REX's R to add.)
+    if (what !== Mask.ToGeneral && rex & 4) return true;
+    i.op = Op.Mask;
+    i.aux = what;
+    i.size = size;
+    i.d = d;
+    i.s = s;
+    return true;
+  };
+  if (map === 3) {
+    if (c < 0x30 || c > 0x33) return false;
+    p++;
+    modrm(i);
+    i.imm = byte();
+    if (prefix !== 1 || long || other !== 0 || mod !== 3) return true;
+    const size = (c & 1 ? 4 : 1) << wide;
+    return of(c < 0x32 ? Mask.Right : Mask.Left, size, reg, rm);
+  }
+  const single =
+    c === 0x44 || (c >= 0x90 && c < 0x94) || c === 0x98 || c === 0x99;
+  if (map !== 1 || (MASKS[c] === undefined && !single)) return false;
+  p++;
+  modrm(i);
+  const size = [2, 1][prefix] << (2 * wide);
+  if (!single) {
+    if (prefix > 1 || !long || mod !== 3 || other > 7) return true;
+    i.v = other;
+    if (c === 0x4b) {
+      if (prefix === 1 && wide) return true;
+      return of(Mask.Unpack, prefix === 1 ? 2 : wide ? 8 : 4, reg, rm);
+    }
+    return of(MASKS[c], size, reg, rm);
+  }
+  if (long || other !== 0) return true;
+  if (c === 0x92 || c === 0x93) {
+    if (mod !== 3 || prefix === 2 || (prefix < 2 && wide)) return true;
+    const bytes = prefix === 3 ? 4 << wide : size;
+    return c === 0x92
+      ? of(Mask.FromGeneral, bytes, reg, E(4))
+      : of(Mask.ToGeneral, bytes, G(4), rm);
+  }
+  if (prefix > 1) return true;
+  if (c === 0x90)
+    return mod === 3
+      ? of(Mask.Move, size, reg, rm)
+      : of(Mask.Load, size, reg, MEM);
+  if (c === 0x91) return mod === 3 ? true : of(Mask.Store, size, MEM, reg);
+  if (mod !== 3) return true;
+  return of(
+    c === 0x44 ? Mask.Not : c === 0x98 ? Mask.OrTest : Mask.Test,
+    size,
+    reg,
+    rm,
+  );
+}
+
+function evex(i: Insn): void {
+  const p0 = byte();
+  const p1 = byte();
+  const p2 = byte();
+  const c = byte();
+  const map = p0 & 7;
+  const w = p1 >> 7;
+  rex = 0x40 | (w << 3) | ((~p0 >> 5) & 7);
+  modrm(i);
+  const memory = mod !== 3;
+  const form = formOf(map, p1 & 3, w, c, reg);
+  if (form === undefined || p0 & 8 || !(p1 & 4)) return;
+  if (form.imm) i.imm = byte();
+  const { masked, place, rounds } = form;
+  const k = p2 & 7;
+  const zeroing = p2 > 127;
+  const b1 = (p2 & 16) !== 0;
+  let l = (p2 >> 5) & 3;
+  const more = p2 & 8 ? 0 : 16;
+  const other = ((~p1 >> 3) & 15) | more;
+  const extended = p0 & 16 ? 0 : 16;
+  if (place === (memory ? 1 : 2)) return;
+  if (memory ? b1 && form.bcast === 0 : b1 && rounds === 0) return;
+  // (With registers that bit takes the length for something else: it's all of it then.)
+  const control = b1 && !memory ? (rounds === 2 ? l : 3) : -1;
+  if (control >= 0) l = 2;
+  else if (l > 2) return;
+  if (form.least < 0) l = 0;
+  else if (l < form.least || l > form.most) return;
+  if (k !== 0 && masked === 0) return;
+  if (k === 0 && (zeroing || masked === 3)) return;
+  if (zeroing && (masked > 1 || (memory && form.store))) return;
+  const vectorIndexed = masked === 3;
+  if (vectorIndexed) {
+    if (rm !== 4 || other & 15) return;
+    i.index = element | more;
+  }
+  const one = form.name === "moveOne" && memory;
+  if ((!form.two || one) && !form.shift && !vectorIndexed && other !== 0)
+    return;
+  // The two operands the ModRM byte says.
+  const ofReg =
+    form.reg === "v"
+      ? reg | ((rex & 4) << 1) | extended
+      : form.reg === "g"
+        ? reg | ((rex & 4) << 1)
+        : reg;
+  if (form.reg === "k" && (rex & 4 || extended)) return;
+  const ofRm = memory
+    ? MEM
+    : form.rm === "v"
+      ? rm | ((rex & 1) << 3) | ((rex & 2) << 3)
+      : form.rm === "g"
+        ? rm | ((rex & 1) << 3)
+        : rm;
+  const length = 16 << l;
+  i.d = form.shift ? other : form.store ? ofRm : ofReg;
+  i.s = form.store ? ofReg : ofRm;
+  i.v = form.two && !one ? other : -1;
+  const bcast = b1 && memory;
+  if (mod === 1) i.disp *= bytesOf(form, length, bcast);
+  if (form.name === "gather" && i.d === i.index) return;
+  i.op = Op.Evex;
+  i.size = length;
+  i.evex = { form, length, k, zeroing, bcast, control };
 }

@@ -196,7 +196,13 @@ function driver(shared: boolean): Uint8Array {
  * the map has: 0. What isn't, `other` is asked for. That's for accesses
  * compiled code didn't find where those near them are.
  */
-function copier(shared: boolean, offset: number, store: boolean): Uint8Array {
+function copier(
+  shared: boolean,
+  offset: number,
+  store: boolean,
+  /** It's for 64 bytes, always, by way of their own spare words. */
+  wide: boolean,
+): Uint8Array {
   const type: Signature = [[Type.I32, Type.I32, Type.I32], [Type.I32]];
   const c = createCode(3);
   const [lo, hi, how] = [0, 1, 2];
@@ -208,8 +214,10 @@ function copier(shared: boolean, offset: number, store: boolean): Uint8Array {
     c.op(W.I32And);
   };
   c.get(how);
-  c.i32(63);
-  c.op(W.I32And);
+  if (!wide) {
+    c.i32(63);
+    c.op(W.I32And);
+  }
   c.set(size);
   c.get(lo);
   c.i32(10);
@@ -231,10 +239,12 @@ function copier(shared: boolean, offset: number, store: boolean): Uint8Array {
   c.op(W.I32LtS);
   c.get(hi);
   c.op(W.I32Or);
-  c.get(how);
-  c.i32(6);
-  c.op(W.I32ShrU);
-  c.op(W.I32Or);
+  if (!wide) {
+    c.get(how);
+    c.i32(6);
+    c.op(W.I32ShrU);
+    c.op(W.I32Or);
+  }
   c.seldom();
   c.get(lo);
   c.get(hi);
@@ -244,9 +254,10 @@ function copier(shared: boolean, offset: number, store: boolean): Uint8Array {
   c.close();
   const spare = (): void => c.i32(0);
   const guest = (): void => c.get(at);
+  const aside = wide ? Own.Wide : Own.Spare;
   const [from, to, memory, base, own, start] = store
-    ? ([spare, guest, OWN, Own.Spare, GUEST, offset] as const)
-    : ([guest, spare, GUEST, offset, OWN, Own.Spare] as const);
+    ? ([spare, guest, OWN, aside, GUEST, offset] as const)
+    : ([guest, spare, GUEST, offset, OWN, aside] as const);
   const move = (r: W, w: W): void => {
     to();
     from();
@@ -259,7 +270,7 @@ function copier(shared: boolean, offset: number, store: boolean): Uint8Array {
     [1, () => move(W.I32Load8U, store ? W.I32Store8 : W.I32Store)],
     [2, () => move(W.I32Load16U, store ? W.I32Store16 : W.I32Store)],
   ];
-  for (const [n, f] of moves) {
+  for (const [n, f] of wide ? [] : moves) {
     c.get(size);
     c.i32(n);
     c.op(W.I32Eq);
@@ -276,12 +287,15 @@ function copier(shared: boolean, offset: number, store: boolean): Uint8Array {
     c.accessVector(V.Store, own, start + by);
   };
   vector(0);
-  c.get(size);
-  c.i32(32);
-  c.op(W.I32Eq);
-  c.open(W.If);
-  vector(16);
-  c.close();
+  if (wide) for (const by of [16, 32, 48]) vector(by);
+  else {
+    c.get(size);
+    c.i32(32);
+    c.op(W.I32Eq);
+    c.open(W.If);
+    vector(16);
+    c.close();
+  }
   c.i32(0);
   return assemble({ shared }, [{ name: "other", type }], type, c);
 }
@@ -299,6 +313,7 @@ export function createMachine(
   const shared = !(guest.buffer instanceof ArrayBuffer);
   const table = new (wasm()!.Table)({ element: "anyfunc", initial: 64 });
   const spare = Own.Spare / 4;
+  const wide = Own.Wide / 4;
 
   // ---------------------------------------------------- what compiled code calls
 
@@ -368,6 +383,22 @@ export function createMachine(
         M.write128(lo, hi, spare);
       });
     },
+    /** As many as 64 bytes, to and from the temporaries evex.ts has: all of them, or none. */
+    readAll: (lo, hi, size) => {
+      if (outside(lo, hi)) return 1;
+      return failed(() => {
+        for (let n = 0; n < size; n += 16)
+          M.read128((lo + n) | 0, hi, wide + (n >> 2));
+      });
+    },
+    writeAll: (lo, hi, size) => {
+      if (outside(lo, hi) || M.watched(lo, size)) return 1;
+      return failed(() => {
+        M.writable(lo, hi, size);
+        for (let n = 0; n < size; n += 16)
+          M.write128((lo + n) | 0, hi, wide + (n >> 2));
+      });
+    },
     /** Where memory is that's read and written; -1 if it can't be, or is on two pages. */
     reach: (lo, hi, size) => {
       if (outside(lo, hi) || (lo & (PAGE - 1)) + size > PAGE) return -1;
@@ -385,11 +416,13 @@ export function createMachine(
     fma: (d, v, s, how, long) => sse.fma(d, v, s, how, long !== 0),
   };
 
-  for (const [name, store] of [
-    ["read", false],
-    ["write", true],
+  for (const [name, store, all] of [
+    ["read", false, false],
+    ["write", true, false],
+    ["readAll", false, true],
+    ["writeAll", true, true],
   ] as const)
-    functions[name] = instantiate(copier(shared, offset, store), {
+    functions[name] = instantiate(copier(shared, offset, store, all), {
       guest,
       own,
       other: functions[name],

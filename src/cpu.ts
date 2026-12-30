@@ -60,6 +60,12 @@ export type Options = {
   vendor?: string;
   name?: string;
   /**
+   * Whether CPUID says there's AVX-512 (F, VL, BW, DQ, CD: x86-64-v4). It's
+   * there whatever it says; but AVX2 is faster here, so programs that would do
+   * with that, as glibc does, had better not be told.
+   */
+  avx512?: boolean;
+  /**
    * What programs read of the segment registers (`mov ax, cs`), those that
    * aren't said being as Linux has them. They're of no other use here.
    */
@@ -158,6 +164,9 @@ export function createX86(options: Options) {
     {
       vendor: options.vendor ?? "GenuineIntel",
       name: options.name ?? "x86-64.js",
+      avx512: options.avx512 ?? false,
+      // (What's compiled already takes no care of those.)
+      widened: () => translator.forgetAll(),
       cs: selectors[1],
       ss: selectors[2],
       limits,
@@ -407,7 +416,7 @@ export function createX86(options: Options) {
     set gsBase(v: number) {
       setReg(GS_BASE, v);
     },
-    /** The FPU's and the vectors' registers, as FXSAVE64 has them (512 bytes, without the upper halves of AVX's), or XSAVE (832). */
+    /** The FPU's and the vectors' registers, as FXSAVE64 has them (512 bytes, without the upper halves of AVX's), or XSAVE (832; or 2688, with AVX-512's). */
     saveFp: (area: Uint8Array): void => I.save(area),
     restoreFp: (area: Uint8Array): void => I.restore(area),
     /** What translate said of a page (its number), or of all, isn't so any more. */

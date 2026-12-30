@@ -12,7 +12,15 @@
 //
 // Flags are what they came of, as they are in JavaScript, in locals of their own.
 // A result that's a NaN, whose bits WebAssembly leaves open, is sse.ts's.
-import { ends, goesOut, onlyOne, reads, stops, writes } from "./blocks.js";
+import {
+  ends,
+  goesOut,
+  onlyOne,
+  reads,
+  stops,
+  vexWrites,
+  writes,
+} from "./blocks.js";
 import type { Block } from "./blocks.js";
 import {
   AF,
@@ -31,6 +39,7 @@ import {
   ZF,
 } from "./insn.js";
 import type { Insn } from "./insn.js";
+import { Mask, bytesOf } from "./evex.js";
 import { EDGE, PAGE } from "./memory.js";
 import { upperImmediate } from "./sse.js";
 import { Sse, Whole } from "./sseops.js";
@@ -43,6 +52,7 @@ import {
   FUEL,
   GS_BASE,
   KIND_SIZE,
+  KREG,
   Kind,
   MXCSR,
   PC,
@@ -56,6 +66,10 @@ import {
   UPPER_HALF,
   WORDS,
   XMM,
+  Z16,
+  ZHI,
+  ZTEMP,
+  ZUPPERS,
 } from "./state.js";
 import { GUEST, OWN, Sat, Type, V, W, assemble, createCode } from "./wasm.js";
 import type { Import, Label, Signature } from "./wasm.js";
@@ -64,6 +78,8 @@ import type { Import, Label, Signature } from "./wasm.js";
 export const enum Own {
   /** 32 bytes on their way to or from memory that isn't reached at once: of the state, in slots nobody else has. */
   Spare = 4 * (XMM + 4 * 24),
+  /** The same for 64 bytes. */
+  Wide = 4 * (XMM + 4 * ZTEMP),
   /** Which region was entered last. */
   Last = 4 * WORDS,
   /** How often each region is still entered before it's looked at again. */
@@ -107,6 +123,8 @@ const SPARSE = 32;
 const IMPORTS: { [name: string]: Signature } = {
   read: [[I32, I32, I32], [I32]],
   write: [[I32, I32, I32], [I32]],
+  readAll: [[I32, I32, I32], [I32]],
+  writeAll: [[I32, I32, I32], [I32]],
   reach: [[I32, I32, I32], [I32]],
   perform: [[I32, I32], [I32]],
   condition: [[I32], [I32]],
@@ -408,7 +426,13 @@ function changesGeneral(i: Insn): boolean {
 /** Bits of the vectors' halves the interpreter changes when it does it. */
 function changesVectors(i: Insn): number {
   const both = (r: number): number => (r < 16 ? 0x10001 << r : 0);
-  if (i.op === Op.Fxrstor || i.op === Op.Xrstor || i.op === Op.VZero) return -1;
+  switch (i.op) {
+    case Op.Fxrstor:
+    case Op.Xrstor:
+    case Op.VZero:
+    case Op.Evex:
+      return -1;
+  }
   if (!ofVectors(i)) return 0;
   if (i.op === Op.VGather) return both(i.d) | both(i.v);
   if (i.op === Op.XStrings) return both(0);
@@ -416,6 +440,8 @@ function changesVectors(i: Insn): number {
 }
 
 export function generate(
+  /** Whether what AVX writes has something above it to be made 0: see state.ts's ZUPPERS. */
+  careful: boolean,
   entry: number,
   roots: Block[],
   order: Block[],
@@ -928,6 +954,7 @@ export function generate(
       loadV(x);
       c.set(vectors[x]);
     }
+    there = 0;
     vsets |= which;
     bare &= ~(which >>> 16);
     flags = { at: "state" };
@@ -1634,9 +1661,9 @@ export function generate(
       const { window, at } = seat;
       lost(window);
       c.seldom(type);
-      ask("read", found(a), size, aligned);
+      ask(size > 32 ? "readAll" : "read", found(a), size, aligned);
       giveUpIf();
-      how(OWN, Own.Spare, () => i32(0));
+      how(OWN, size > 32 ? Own.Wide : Own.Spare, () => i32(0));
       c.otherwise();
       how(GUEST, guest.offset + at, () => from(window.local));
       c.close();
@@ -1658,9 +1685,9 @@ export function generate(
       type,
       () => how(GUEST, guest.offset, () => from(u)),
       () => {
-        ask("read", a, size, aligned);
+        ask(size > 32 ? "readAll" : "read", a, size, aligned);
         giveUpIf();
-        how(OWN, Own.Spare, () => i32(0));
+        how(OWN, size > 32 ? Own.Wide : Own.Spare, () => i32(0));
       },
     );
     proven(a);
@@ -1686,8 +1713,8 @@ export function generate(
       const { window, at } = seat;
       lost(window);
       c.seldom();
-      how(OWN, Own.Spare, () => i32(0));
-      ask("write", found(a), size, aligned);
+      how(OWN, size > 32 ? Own.Wide : Own.Spare, () => i32(0));
+      ask(size > 32 ? "writeAll" : "write", found(a), size, aligned);
       giveUpIf();
       c.otherwise();
       how(GUEST, guest.offset + at, () => from(window.local));
@@ -1709,8 +1736,8 @@ export function generate(
       None,
       () => how(GUEST, guest.offset, () => from(u)),
       () => {
-        how(OWN, Own.Spare, () => i32(0));
-        ask("write", a, size, aligned);
+        how(OWN, size > 32 ? Own.Wide : Own.Spare, () => i32(0));
+        ask(size > 32 ? "writeAll" : "write", a, size, aligned);
         giveUpIf();
       },
     );
@@ -3466,26 +3493,56 @@ export function generate(
   }
 
   /** FMA's: the engine's own, if that's rounded once; what's a NaN, and all of it if not, is sse.ts's. */
-  function multiplyAdd(i: Insn): void {
-    const { d, v, aux: how } = i;
+  /** FMA by sse.ts. */
+  function fusedByOthers(how: number, D: Value, O: Value, s: Value): void {
+    storeV(GIVEN, D);
+    storeV(OTHER, O);
+    storeV(TEMP, s);
+    for (const k of [GIVEN, OTHER, TEMP, how, 0]) i32(k);
+    call("fma");
+    loadV(GIVEN);
+  }
+  /** FMA of 16 bytes: `how` is VFma's `aux`, D the destination, O the other register. */
+  function fusedOf(how: number, D: Source, O: Source, s: Source): Result {
     const kind = how & 7;
     const form = (how >> 3) & 3;
     const long = (how & 32) !== 0;
     const one = (how & 64) !== 0;
-    const halves = one || i.vex === 1 ? [0, 1].slice(0, 1) : [0, 1];
-    const theirs = (D: Value, O: Value, s: Value): void => {
-      storeV(GIVEN, D);
-      storeV(OTHER, O);
-      storeV(TEMP, s);
-      for (const k of [GIVEN, OTHER, TEMP, how, 0]) i32(k);
-      call("fma");
-      loadV(GIVEN);
-    };
+    const of = form === 0 ? [D, s, O] : form === 1 ? [O, D, s] : [O, s, D];
+    for (const x of of) {
+      if (one && typeof x !== "number" && x.one && x.long === long) {
+        from(x.out);
+        vector(long ? V.F64x2Splat : V.F32x4Splat);
+      } else full(x);
+    }
+    if (kind > 3) {
+      // (Every other one is taken away.)
+      const [e, o] = kind === 4 ? [0x80000000, 0] : [0, 0x80000000];
+      c.v128(long ? [0, e, 0, o] : [e, o, e, o]);
+      vector(V.Xor);
+    } else if (kind & 1) vector(long ? V.F64x2Neg : V.F32x4Neg);
+    const minus = kind < 4 && (kind & 2) !== 0;
+    if (long) vector(minus ? V.F64x2Nmadd : V.F64x2Madd);
+    else vector(minus ? V.F32x4Nmadd : V.F32x4Madd);
+    if (one) c.lane(long ? V.F64x2Extract : V.F32x4Extract, 0);
+    return pend(one, long, false, of, D, () =>
+      fusedByOthers(
+        how,
+        () => full(D),
+        () => full(O),
+        () => full(s),
+      ),
+    );
+  }
+  function multiplyAdd(i: Insn): void {
+    const { d, v, aux: how } = i;
+    const halves = (how & 64) !== 0 || i.vex === 1 ? [0] : [0, 1];
     if (!fused) {
       const s = operand(i);
       const done = halves.map((n) => {
         const at = n * UPPER_HALF;
-        theirs(
+        fusedByOthers(
+          how,
           () => getV(d + at),
           () => getV(v + at),
           () => s(n),
@@ -3499,38 +3556,961 @@ export function generate(
     } else {
       room(halves.length);
       const s = sources(i, halves);
-      const made = halves.map((n) => {
-        const D = source(d + n * UPPER_HALF);
-        const O = source(v + n * UPPER_HALF);
-        const of =
-          form === 0 ? [D, s[n], O] : form === 1 ? [O, D, s[n]] : [O, s[n], D];
-        for (const x of of) {
-          if (one && typeof x !== "number" && x.one && x.long === long) {
-            from(x.out);
-            vector(long ? V.F64x2Splat : V.F32x4Splat);
-          } else full(x);
-        }
-        if (kind > 3) {
-          // (Every other one is taken away.)
-          const [e, o] = kind === 4 ? [0x80000000, 0] : [0, 0x80000000];
-          c.v128(long ? [0, e, 0, o] : [e, o, e, o]);
-          vector(V.Xor);
-        } else if (kind & 1) vector(long ? V.F64x2Neg : V.F32x4Neg);
-        const minus = kind < 4 && (kind & 2) !== 0;
-        if (long) vector(minus ? V.F64x2Nmadd : V.F64x2Madd);
-        else vector(minus ? V.F32x4Nmadd : V.F32x4Madd);
-        if (one) c.lane(long ? V.F64x2Extract : V.F32x4Extract, 0);
-        return pend(one, long, false, of, D, () =>
-          theirs(
-            () => full(D),
-            () => full(O),
-            () => full(s[n]),
-          ),
-        );
-      });
+      const made = halves.map((n) =>
+        fusedOf(
+          how,
+          source(d + n * UPPER_HALF),
+          source(v + n * UPPER_HALF),
+          s[n],
+        ),
+      );
       made.forEach((r, n) => holds(d + n * UPPER_HALF, r));
     }
     if (halves.length === 1) clear(d);
+  }
+
+  // ---------------------------------------------------- AVX-512
+
+  // What there's of it in locals is what AVX has there: the lower half of the
+  // first 16 registers. Everything else is in the state, always as it is.
+
+  /** Of those 16, whose upper halves are known to be there: see state.ts's ZUPPERS. */
+  let there = 0;
+  const slotOf = (r: number, q: number): number =>
+    r >= 16
+      ? Z16 + 4 * (r - 16) + q
+      : q < 2
+        ? r + q * UPPER_HALF
+        : ZHI + 2 * r + q - 2;
+  const setUppers = (bits: number, set: boolean): void =>
+    store(W.I32Store, ZUPPERS, () => {
+      load(W.I32Load, ZUPPERS);
+      i32(set ? bits : ~bits);
+      op(set ? W.I32Or : W.I32And);
+    });
+  /** Makes the upper half of one of the first 16 what the state has of it: 0, if it's not there. */
+  function ensure(r: number): void {
+    if (r >= 16 || (there >> r) & 1) return;
+    load(W.I32Load, ZUPPERS);
+    i32(1 << r);
+    op(W.I32And);
+    op(W.I32Eqz);
+    c.open(W.If);
+    for (const q of [2, 3]) storeV(slotOf(r, q), nothing);
+    setUppers(1 << r, true);
+    c.close();
+    there |= 1 << r;
+  }
+  /** Sixteen bytes of a register, on the stack: `q` is which. */
+  function part(r: number, q: number): void {
+    if (r < 16 && q < 2) return getV(r + q * UPPER_HALF);
+    loadV(slotOf(r, q));
+  }
+  /** A register gets what's in locals, 16 bytes each, and 0 above that. */
+  function putAll(r: number, all: number[]): void {
+    all.forEach((t, q) => {
+      if (r < 16 && q < 2) {
+        from(t);
+        setV(r + q * UPPER_HALF);
+      } else storeV(slotOf(r, q), () => from(t));
+    });
+    if (r >= 16) {
+      for (let q = all.length; q < 4; q++) storeV(slotOf(r, q), nothing);
+      return;
+    }
+    if (all.length === 1) clear(r);
+    const bit = 1 << r;
+    if (all.length < 4) {
+      setUppers(bit, false);
+      there &= ~bit;
+    } else if (!(there & bit)) {
+      setUppers(bit, true);
+      there |= bit;
+    }
+  }
+  /** All ones for each element of 16 bytes that a mask has. */
+  function maskOf(k: number, q: number, size: number): void {
+    const n = 16 / size;
+    i32(0);
+    c.access(W.I32Load16U, OWN, 4 * (KREG + 2 * k) + ((q * n) >> 3));
+    const by = (q * n) & 7;
+    let bits: number[];
+    if (size >= 4) {
+      vector(V.I32x4Splat);
+      const [x, y] = [1 << by, 2 << by];
+      bits = size === 8 ? [x, x, y, y] : [x, y, 4 << by, 8 << by];
+    } else if (size === 2) {
+      vector(V.I16x8Splat);
+      bits = [0x20001, 0x80004, 0x200010, 0x800040];
+    } else {
+      vector(V.I16x8Splat);
+      const t = temp(V128);
+      c.tee(t);
+      from(t);
+      c.shuffle([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
+      bits = [0x08040201, 0x80402010 | 0, 0x08040201, 0x80402010 | 0];
+    }
+    c.v128(bits);
+    vector(V.And);
+    c.v128(bits);
+    vector(size === 1 ? V.I8x16Eq : size === 2 ? V.I16x8Eq : V.I32x4Eq);
+  }
+  /** Locals with what an instruction made go where it says, as far as its mask does. */
+  function finishAll(
+    i: Insn,
+    all: number[],
+    size = i.evex!.form.size,
+    rest: ((q: number) => void) | null = null,
+  ): void {
+    const { k, zeroing } = i.evex!;
+    if (k !== 0)
+      all.forEach((t, q) => {
+        from(t);
+        if (zeroing) nothing();
+        else if (rest !== null) rest(q);
+        else part(i.d, q);
+        maskOf(k, q, size);
+        vector(V.Bitselect);
+        c.set(t);
+      });
+    putAll(i.d, all);
+  }
+  /** Whether an address is one that more of may be asked for: base, index and what's not too far. */
+  const plainly = (i: Insn): boolean =>
+    i.seg === 0 &&
+    !i.a32 &&
+    (i.index >= 0 || (i.base >= 0 && Math.abs(i.disp) < EDGE - 64));
+  /** So many bytes of memory, in locals of 16 each. */
+  function block16(i: Insn, bytes: number): number[] {
+    const all = Array.from({ length: bytes >> 4 }, () => temp(V128));
+    read(memory(i), bytes, false, None, (m, offset, address) => {
+      address();
+      const at = keep(I32);
+      all.forEach((t, n) => {
+        from(at);
+        c.accessVector(V.Load, m, offset + 16 * n);
+        c.set(t);
+      });
+    });
+    return all;
+  }
+  /** The other source, by its 16 bytes: a register, or memory, `bytes` of it. */
+  function sourceOf(i: Insn, bytes: number): (q: number) => void {
+    const { bcast } = i.evex!;
+    if (i.s !== MEM) return (q) => part(i.s, q);
+    if (!bcast && bytes >= 16) {
+      const all = block16(i, bytes);
+      return (q) => from(all[q]);
+    }
+    const v = bcast
+      ? bytes === 8
+        ? V.Load64Splat
+        : V.Load32Splat
+      : bytes === 8
+        ? V.Load64Zero
+        : V.Load32Zero;
+    read(memory(i), bytes, false, V128, (m, offset, address) => {
+      address();
+      c.accessVector(v, m, offset);
+    });
+    const t = keep(V128);
+    return () => from(t);
+  }
+  function storeAll(i: Insn, all: number[], size: number): void {
+    const { k } = i.evex!;
+    const bytes = 16 * all.length;
+    if (k !== 0) {
+      // (What the mask leaves out is written as it was.)
+      const was = block16({ ...i, s: MEM }, bytes);
+      all.forEach((t, q) => {
+        from(t);
+        from(was[q]);
+        maskOf(k, q, size);
+        vector(V.Bitselect);
+        c.set(t);
+      });
+    }
+    write(memory(i), bytes, false, (m, offset, address) => {
+      address();
+      const at = keep(I32);
+      all.forEach((t, n) => {
+        from(at);
+        from(t);
+        c.accessVector(V.Store, m, offset + 16 * n);
+      });
+    });
+  }
+  /** What each 16 bytes come to is kept, before any of it is written. */
+  const made = (parts: number, f: (q: number) => void): number[] =>
+    Array.from({ length: parts }, (_, q) => {
+      f(q);
+      return keep(V128);
+    });
+  /** What's compared, all ones where it's so: a mask's bits. */
+  function collect(
+    i: Insn,
+    parts: number,
+    size: number,
+    f: (q: number) => void,
+  ): void {
+    const n = 16 / size;
+    const wide = parts * n > 32;
+    for (let q = 0; q < parts; q++) {
+      f(q);
+      vector(
+        size === 1
+          ? V.I8x16Bitmask
+          : size === 2
+            ? V.I16x8Bitmask
+            : size === 4
+              ? V.I32x4Bitmask
+              : V.I64x2Bitmask,
+      );
+      if (wide) {
+        op(W.I64ExtendI32U);
+        if (q > 0) {
+          i64(q * n, 0);
+          op(W.I64Shl);
+          op(W.I64Or);
+        }
+      } else if (q > 0) {
+        i32(q * n);
+        op(W.I32Shl);
+        op(W.I32Or);
+      }
+    }
+    if (!wide) op(W.I64ExtendI32U);
+    const { k } = i.evex!;
+    if (k !== 0) {
+      load(W.I64Load, KREG + 2 * k);
+      op(W.I64And);
+    }
+    const t = keep(I64);
+    store(W.I64Store, KREG + 2 * i.d, () => from(t));
+  }
+  /** Integers compared: `how` is an immediate's three bits. */
+  function comparedIntegers(
+    size: number,
+    signed: boolean,
+    how: number,
+    a: Value,
+    b: Value,
+  ): void {
+    const pick = (...v: V[]): void =>
+      vector(v[size === 1 ? 0 : size === 2 ? 1 : size === 4 ? 2 : 3]);
+    const invert = (): void => vector(V.Not);
+    const equal = (): void => pick(V.I8x16Eq, V.I16x8Eq, V.I32x4Eq, V.I64x2Eq);
+    if ((how & 3) === 3) return same(how & 4 ? -1 : 0);
+    if ((how & 3) === 0) {
+      a();
+      b();
+      equal();
+      return how & 4 ? invert() : undefined;
+    }
+    // a < b, or a <= b, which is that b < a isn't so.
+    const [x, y] = (how & 3) === 1 ? [a, b] : [b, a];
+    const not = ((how & 3) === 2) !== how > 3;
+    if (signed || size === 8) {
+      for (const v of [y, x]) {
+        v();
+        if (signed) continue;
+        c.v128([0, 0x80000000, 0, 0x80000000]);
+        vector(V.Xor);
+      }
+      pick(V.I8x16GtS, V.I16x8GtS, V.I32x4GtS, V.I64x2GtS);
+      return not ? invert() : undefined;
+    }
+    // (x >= y: the greater of them is x.)
+    x();
+    y();
+    pick(V.I8x16MaxU, V.I16x8MaxU, V.I32x4MaxU);
+    x();
+    equal();
+    if (!not) invert();
+  }
+
+  /** Conversions that SSE has: what each is of, by `convert`'s kinds (see evex.ts). */
+  const CONVERSIONS: { [op: number]: Sse } = {
+    [0 | (1 << 3)]: Sse.Cvtps2pd,
+    [1 | (0 << 3)]: Sse.Cvtpd2ps,
+    [2 | (0 << 3)]: Sse.Cvtdq2ps,
+    [2 | (1 << 3)]: Sse.Cvtdq2pd,
+    [0 | (2 << 3) | 64]: Sse.Cvttps2dq,
+    [1 | (2 << 3) | 64]: Sse.Cvttpd2dq,
+  };
+
+  /** An instruction of EVEX's: whether it was done, before which nothing was. */
+  function evex(i: Insn): boolean {
+    const e = i.evex!;
+    const { form, length, k, bcast } = e;
+    const { size, name, op: what } = form;
+    const memory = i.s === MEM || i.d === MEM;
+    if (memory && !plainly(i)) return false;
+    const parts = length >> 4;
+    const bytes = bytesOf(form, length, bcast);
+    /** Registers of which there's more than AVX has. */
+    const whole = (...all: number[]): void => {
+      if (length === 64) for (const r of all) if (r >= 0 && r < 32) ensure(r);
+    };
+    const old = k !== 0 && !e.zeroing && form.reg === "v" && i.d !== MEM;
+    switch (name) {
+      case "move": {
+        if (k !== 0 && i.d === MEM && guest.shared) return false;
+        if (memory && what !== 0) {
+          // (All of it has to be aligned; how far something is from the program always is the same.)
+          if (i.base === RIP) {
+            if ((pc + i.len + i.disp) & (length - 1)) return false;
+          } else {
+            low(i);
+            i32(i.disp);
+            op(W.I32Add);
+            i32(length - 1);
+            op(W.I32And);
+            giveUpIf();
+          }
+        }
+        whole(i.s, old ? i.d : -1);
+        const s = sourceOf(i, length);
+        const all = made(parts, s);
+        if (i.d === MEM) storeAll(i, all, size);
+        else finishAll(i, all);
+        return true;
+      }
+      case "lanes": {
+        whole(i.v, i.s, old ? i.d : -1);
+        const s = sourceOf(i, bytes);
+        if (passesOn(what)) {
+          const [a, b] = [made(parts, (q) => part(i.v, q)), made(parts, s)];
+          const all = a.map((x, q) => numeric(what, x, b[q]));
+          look();
+          unseen.length = 0;
+          finishAll(
+            i,
+            all.map((r) => r.out),
+          );
+          for (const l of lasting.values()) l.used = 0;
+          return true;
+        }
+        let { imm } = i;
+        finishAll(
+          i,
+          made(parts, (q) => {
+            if (q > 0) imm = upperImmediate(what, imm);
+            vectorOf(
+              what,
+              () => part(i.v, q),
+              () => s(q),
+              imm,
+              nothing,
+            );
+          }),
+        );
+        return true;
+      }
+      case "lanesOfOne": {
+        whole(i.s, old ? i.d : -1);
+        const s = sourceOf(i, bytes);
+        if (passesOn(what)) {
+          const b = made(parts, s);
+          const all = b.map((x) => numeric(what, x, x));
+          look();
+          unseen.length = 0;
+          finishAll(
+            i,
+            all.map((r) => r.out),
+          );
+          for (const l of lasting.values()) l.used = 0;
+          return true;
+        }
+        let { imm } = i;
+        finishAll(
+          i,
+          made(parts, (q) => {
+            if (q > 0) imm = upperImmediate(what, imm);
+            const v = (): void => s(q);
+            vectorOf(what, v, v, imm, nothing);
+          }),
+        );
+        return true;
+      }
+      case "fused": {
+        if (!fused) return false;
+        whole(i.v, i.s, i.d);
+        const s = sourceOf(i, bytes);
+        const [a, b, d] = [
+          made(parts, (q) => part(i.v, q)),
+          made(parts, s),
+          made(parts, (q) => part(i.d, q)),
+        ];
+        const all = a.map((x, q) => fusedOf(what, d[q], x, b[q]));
+        look();
+        unseen.length = 0;
+        finishAll(
+          i,
+          all.map((r) => r.out),
+        );
+        for (const l of lasting.values()) l.used = 0;
+        return true;
+      }
+      case "first":
+      case "convertFirst":
+      case "fused1": {
+        if (k !== 0 || (name === "fused1" && !fused)) return false;
+        const s = sourceOf(i, form.tuple as number);
+        const [a] = made(1, () => part(i.v, 0));
+        const [b] = made(1, () => s(0));
+        if (name !== "fused1" && !passesOn(what)) {
+          vectorOf(
+            what,
+            () => from(a),
+            () => from(b),
+            0,
+            nothing,
+          );
+          putAll(i.d, [keep(V128)]);
+          return true;
+        }
+        const r =
+          name === "fused1"
+            ? fusedOf(what, made(1, () => part(i.d, 0))[0], a, b)
+            : numeric(what, a, b);
+        look();
+        unseen.length = 0;
+        full(r);
+        putAll(i.d, [keep(V128)]);
+        for (const l of lasting.values()) l.used = 0;
+        return true;
+      }
+      case "moveOne": {
+        if (k !== 0) return false;
+        if (i.d === MEM) {
+          part(i.s, 0);
+          c.lane(size === 8 ? V.I64x2Extract : V.I32x4Extract, 0);
+          const t = keep(size === 8 ? I64 : I32);
+          put(generalMemory(i), size, () => from(t));
+          return true;
+        }
+        const s = sourceOf(i, size);
+        s(0);
+        if (i.s !== MEM) {
+          part(i.v, 0);
+          c.shuffle(size === 8 ? words(0, 1, 6, 7) : words(0, 5, 6, 7));
+        }
+        putAll(i.d, [keep(V128)]);
+        return true;
+      }
+      case "lowQuad": {
+        if (i.d === MEM) {
+          part(i.s, 0);
+          c.lane(V.I64x2Extract, 0);
+          const t = keep(I64);
+          put(generalMemory(i), 8, () => from(t));
+          return true;
+        }
+        const s = sourceOf(i, 8);
+        s(0);
+        nothing();
+        c.shuffle(words(0, 1, 4, 4));
+        putAll(i.d, [keep(V128)]);
+        return true;
+      }
+      case "fromGeneral":
+        if (i.s === MEM) sourceOf(i, size)(0);
+        else {
+          nothing();
+          register(i.s, size);
+          c.lane(size === 8 ? V.I64x2Replace : V.I32x4Replace, 0);
+        }
+        putAll(i.d, [keep(V128)]);
+        return true;
+      case "toGeneral": {
+        part(i.s, 0);
+        c.lane(size === 8 ? V.I64x2Extract : V.I32x4Extract, 0);
+        const t = keep(size === 8 ? I64 : I32);
+        if (i.d === MEM) put(generalMemory(i), size, () => from(t));
+        else {
+          from(t);
+          setSized(i.d, size);
+        }
+        return true;
+      }
+      case "compareFlags": {
+        const long = size === 8;
+        const s = sourceOf(i, size);
+        if (live === 0) {
+          flags = { at: "nowhere" };
+          return true;
+        }
+        for (const [v, to] of [
+          [(): void => part(i.d, 0), ax],
+          [(): void => s(0), bx],
+        ] as [Value, number][]) {
+          number(v, long);
+          if (!long) op(W.F64PromoteF32);
+          c.set(to);
+        }
+        flags = { at: "floats" };
+        return true;
+      }
+      case "blend": {
+        whole(i.v, i.s);
+        const s = sourceOf(i, bytes);
+        finishAll(i, made(parts, s), size, (q) => part(i.v, q));
+        return true;
+      }
+      case "ternary": {
+        whole(i.v, i.s, i.d);
+        const s = sourceOf(i, bytes);
+        // Which products of the three there's an odd number of: bits 0-2 of `n` say of which.
+        const odd = Array.from({ length: 8 }, (_, n) => {
+          let r = 0;
+          for (let m = 0; m < 8; m++) if ((m & ~n) === 0) r ^= i.imm >> m;
+          return r & 1;
+        });
+        finishAll(
+          i,
+          made(parts, (q) => {
+            const of = [
+              (): void => s(q),
+              (): void => part(i.v, q),
+              (): void => part(i.d, q),
+            ];
+            let some = false;
+            for (let n = 1; n < 8; n++) {
+              if (!odd[n]) continue;
+              let more = false;
+              of.forEach((v, m) => {
+                if (!((n >> m) & 1)) return;
+                v();
+                if (more) vector(V.And);
+                more = true;
+              });
+              if (some) vector(V.Xor);
+              some = true;
+            }
+            if (!some) same(odd[0] ? -1 : 0);
+            else if (odd[0]) vector(V.Not);
+          }),
+        );
+        return true;
+      }
+      case "repeat": {
+        if (what < 4 && i.s === MEM) return false;
+        whole(old ? i.d : -1);
+        const s = form.rm === "g" ? null : sourceOf(i, what);
+        const all = made(what === 32 ? 2 : 1, (q) => {
+          if (s === null) {
+            register(i.s, size);
+            return vector(
+              [V.I8x16Splat, V.I16x8Splat, V.I32x4Splat, V.I64x2Splat][
+                sizeIndex(size)
+              ],
+            );
+          }
+          s(q);
+          if (what >= 16) return;
+          s(q);
+          c.shuffle(
+            what === 1
+              ? new Array<number>(16).fill(0)
+              : what === 2
+                ? halves(0, 0, 0, 0, 0, 0, 0, 0)
+                : what === 4
+                  ? words(0, 0, 0, 0)
+                  : words(0, 1, 0, 1),
+          );
+        });
+        finishAll(
+          i,
+          made(parts, (q) => from(all[q % all.length])),
+        );
+        return true;
+      }
+      case "shiftBy":
+      case "shiftAll": {
+        const by = name === "shiftBy";
+        whole(by ? i.s : i.v, old ? i.d : -1);
+        const s = sourceOf(i, bytes);
+        finishAll(
+          i,
+          made(parts, (q) =>
+            vectorOf(
+              what,
+              () => (by ? s(q) : part(i.v, q)),
+              by ? null : () => s(0),
+              i.imm,
+              nothing,
+            ),
+          ),
+        );
+        return true;
+      }
+      case "rotateBy": {
+        whole(i.s, old ? i.d : -1);
+        const s = sourceOf(i, bytes);
+        const bits = 8 * size;
+        const left = (what === 1 ? i.imm : -i.imm) & (bits - 1);
+        const long = size === 8;
+        finishAll(
+          i,
+          made(parts, (q) => {
+            s(q);
+            if (left === 0) return;
+            i32(left);
+            vector(long ? V.I64x2Shl : V.I32x4Shl);
+            s(q);
+            i32(bits - left);
+            vector(long ? V.I64x2ShrU : V.I32x4ShrU);
+            vector(V.Or);
+          }),
+        );
+        return true;
+      }
+      case "permuteBy": {
+        whole(i.s, old ? i.d : -1);
+        const s = sourceOf(i, bytes);
+        finishAll(
+          i,
+          made(parts, (q) => {
+            const [x, y] = [0, 1].map(
+              (n) => (i.imm >> (2 * ((2 * q + n) & 3))) & 3,
+            );
+            s((q & 2) | (x >> 1));
+            s((q & 2) | (y >> 1));
+            const [a, b] = [2 * (x & 1), 4 + 2 * (y & 1)];
+            c.shuffle(words(a, a + 1, b, b + 1));
+          }),
+        );
+        return true;
+      }
+      case "shuffleLanes": {
+        whole(i.v, i.s, old ? i.d : -1);
+        const s = sourceOf(i, bytes);
+        const bits = parts === 4 ? 2 : 1;
+        finishAll(
+          i,
+          made(parts, (q) => {
+            const n = (i.imm >> (q * bits)) & (parts - 1);
+            if (2 * q < parts) part(i.v, n);
+            else s(n);
+          }),
+        );
+        return true;
+      }
+      case "align": {
+        whole(i.v, i.s, old ? i.d : -1);
+        const s = sourceOf(i, bytes);
+        const by = (i.imm & (length / size - 1)) * size;
+        const at = (n: number): void => {
+          if (n < parts) s(n);
+          else part(i.v, n - parts);
+        };
+        finishAll(
+          i,
+          made(parts, (q) => {
+            const n = q + (by >> 4);
+            at(n);
+            if ((by & 15) === 0) return;
+            at(n + 1);
+            c.shuffle(Array.from({ length: 16 }, (_, m) => m + (by & 15)));
+          }),
+        );
+        return true;
+      }
+      case "insertPart": {
+        whole(i.v, old ? i.d : -1);
+        const s = sourceOf(i, what);
+        const n = what >> 4;
+        const to = (i.imm & (length / what - 1)) * n;
+        finishAll(
+          i,
+          made(parts, (q) => {
+            if (q >= to && q < to + n) s(q - to);
+            else part(i.v, q);
+          }),
+        );
+        return true;
+      }
+      case "extractPart": {
+        if (k !== 0) return false;
+        whole(i.s);
+        const n = what >> 4;
+        const first = (i.imm & (length / what - 1)) * n;
+        const all = made(n, (q) => part(i.s, first + q));
+        if (i.d === MEM) storeAll(i, all, size);
+        else putAll(i.d, all);
+        return true;
+      }
+      case "extend": {
+        const from1 = what & 15;
+        if (bytes < 4) return false;
+        whole(old ? i.d : -1);
+        const s = sourceOf(i, bytes);
+        const signs = (what & 16) !== 0;
+        const steps = LONGER[signs ? "signed" : "unsigned"].slice(
+          sizeIndex(from1),
+          sizeIndex(size),
+        );
+        const each = (16 * from1) / size;
+        finishAll(
+          i,
+          made(parts, (q) => {
+            const at = q * each;
+            const v = (): void => s(at >> 4);
+            v();
+            if (at & 15) {
+              v();
+              c.shuffle(
+                Array.from({ length: 16 }, (_, m) => ((at & 15) + m) & 15),
+              );
+            }
+            for (const [low] of steps) vector(low);
+          }),
+        );
+        return true;
+      }
+      case "convert": {
+        const sse = CONVERSIONS[what];
+        if (sse === undefined) return false;
+        const of = form.bcast;
+        whole(of > size ? -1 : old ? i.d : -1, of < size ? -1 : i.s);
+        const s = sourceOf(i, bytes);
+        const each = (v: Value): void => vectorOf(sse, v, v, 0, nothing);
+        if (of === size)
+          finishAll(
+            i,
+            made(parts, (q) => each(() => s(q))),
+          );
+        else if (of < size)
+          finishAll(
+            i,
+            made(parts, (q) => {
+              const [t] = made(1, () => {
+                s(bcast ? 0 : q >> 1);
+                if (!(q & 1) || bcast) return;
+                s(q >> 1);
+                c.shuffle(words(2, 3, 2, 3));
+              });
+              each(() => from(t));
+            }),
+          );
+        else {
+          const all = made(parts, (q) => each(() => s(q)));
+          finishAll(
+            i,
+            made(Math.max(1, parts >> 1), (q) => {
+              from(all[2 * q]);
+              if (parts === 1) nothing();
+              else from(all[2 * q + 1]);
+              c.shuffle(words(0, 1, 4, 5));
+            }),
+            size,
+            // (Two of 16 bytes are 8, which is all there's a mask for: the rest is 0.)
+            parts > 1
+              ? null
+              : () => {
+                  part(i.d, 0);
+                  nothing();
+                  c.shuffle(words(0, 1, 4, 4));
+                },
+          );
+        }
+        return true;
+      }
+      case "compare": {
+        whole(i.v, i.s);
+        const s = sourceOf(i, bytes);
+        const how = what & 8 ? i.imm & 7 : what & 7;
+        collect(i, parts, size, (q) =>
+          comparedIntegers(
+            size,
+            (what & 16) !== 0,
+            how,
+            () => part(i.v, q),
+            () => s(q),
+          ),
+        );
+        return true;
+      }
+      case "testBits": {
+        whole(i.v, i.s);
+        const s = sourceOf(i, bytes);
+        collect(i, parts, size, (q) =>
+          comparedIntegers(
+            size,
+            true,
+            what === 1 ? 0 : 4,
+            () => {
+              part(i.v, q);
+              s(q);
+              vector(V.And);
+            },
+            nothing,
+          ),
+        );
+        return true;
+      }
+      case "compareFloats": {
+        whole(i.v, i.s);
+        const s = sourceOf(i, bytes);
+        collect(i, parts, size, (q) =>
+          compared(
+            size === 8,
+            () => part(i.v, q),
+            () => s(q),
+            i.imm & 31,
+          ),
+        );
+        return true;
+      }
+    }
+    return false;
+  }
+  const generalMemory = (i: Insn): Address => memory(i);
+
+  /** Of mask registers: whether it was done. */
+  function masks(i: Insn): boolean {
+    const { d, s, v, size } = i;
+    if (i.s === MEM || i.d === MEM) {
+      if (!plainly(i)) return false;
+    }
+    const get64 = (k: number): void => load(W.I64Load, KREG + 2 * k);
+    const cut = (): void => {
+      if (size === 8) return;
+      i64(size === 4 ? -1 : size === 2 ? 65535 : 255, 0);
+      op(W.I64And);
+    };
+    const set64 = (): void => {
+      const t = keep(I64);
+      store(W.I64Store, KREG + 2 * d, () => from(t));
+    };
+    const two = (w: W, not = false): true => {
+      get64(v);
+      get64(s);
+      op(w);
+      if (not) {
+        i64(-1, -1);
+        op(W.I64Xor);
+      }
+      cut();
+      set64();
+      return true;
+    };
+    switch (i.aux as Mask) {
+      case Mask.And:
+        return two(W.I64And);
+      case Mask.Or:
+        return two(W.I64Or);
+      case Mask.Xor:
+        return two(W.I64Xor);
+      case Mask.Xnor:
+        return two(W.I64Xor, true);
+      case Mask.Add:
+        return two(W.I64Add);
+      case Mask.Andn:
+        get64(v);
+        i64(-1, -1);
+        op(W.I64Xor);
+        get64(s);
+        op(W.I64And);
+        cut();
+        set64();
+        return true;
+      case Mask.Not:
+        get64(s);
+        i64(-1, -1);
+        op(W.I64Xor);
+        cut();
+        set64();
+        return true;
+      case Mask.Move:
+        get64(s);
+        cut();
+        set64();
+        return true;
+      case Mask.Unpack:
+        get64(s);
+        i64(size === 8 ? -1 : size === 4 ? 65535 : 255, 0);
+        op(W.I64And);
+        get64(v);
+        i64(4 * size, 0);
+        op(W.I64Shl);
+        op(W.I64Or);
+        cut();
+        set64();
+        return true;
+      case Mask.Right:
+      case Mask.Left:
+        if (i.imm >= 8 * size) i64(0, 0);
+        else {
+          get64(s);
+          cut();
+          i64(i.imm, 0);
+          op((i.aux as Mask) === Mask.Left ? W.I64Shl : W.I64ShrU);
+          cut();
+        }
+        set64();
+        return true;
+      case Mask.Load:
+        fetch(memory(i), size);
+        if (size < 8) op(W.I64ExtendI32U);
+        set64();
+        return true;
+      case Mask.Store: {
+        get64(s);
+        if (size < 8) op(W.I32WrapI64);
+        const t = keep(size === 8 ? I64 : I32);
+        put(memory(i), size, () => from(t));
+        return true;
+      }
+      case Mask.FromGeneral:
+        get(s);
+        cut();
+        set64();
+        return true;
+      case Mask.ToGeneral:
+        get64(s);
+        cut();
+        if (size === 8) set(d, false);
+        else {
+          op(W.I32WrapI64);
+          setSized(d, 4);
+        }
+        return true;
+      case Mask.OrTest:
+      case Mask.Test: {
+        if (live === 0) {
+          flags = { at: "nowhere" };
+          return true;
+        }
+        const tests = (i.aux as Mask) === Mask.Test;
+        get64(d);
+        get64(s);
+        op(tests ? W.I64And : W.I64Or);
+        cut();
+        op(W.I64Eqz);
+        i32(6);
+        op(W.I32Shl);
+        if (tests) {
+          get64(d);
+          i64(-1, -1);
+          op(W.I64Xor);
+          get64(s);
+          op(W.I64And);
+        } else {
+          get64(d);
+          get64(s);
+          op(W.I64Or);
+          i64(-1, -1);
+          op(W.I64Xor);
+        }
+        cut();
+        op(W.I64Eqz);
+        op(W.I32Or);
+        pack();
+        return true;
+      }
+    }
   }
 
   // ---------------------------------------------------- each instruction
@@ -3541,9 +4521,27 @@ export function generate(
     // (What memory's functions couldn't do so often, or what there's no other way for.)
     if (often(i) && (i.d === MEM || i.s === MEM || onlyOne(i)))
       return perform();
+    if (i.op === Op.Evex || i.op === Op.Mask) {
+      settle();
+      if (!(i.op === Op.Evex ? evex(i) : masks(i))) perform();
+      return;
+    }
     if (ofVectors(i)) {
       if (!waits(i)) settle();
-      if (!vectorial(i)) perform();
+      if (!vectorial(i)) return perform();
+      if (!careful) return;
+      if (i.op === Op.VZero) {
+        there = 0;
+        return store(W.I32Store, ZUPPERS, () => i32(0));
+      }
+      const which = vexWrites(i);
+      if (which === 0) return;
+      there &= ~which;
+      store(W.I32Store, ZUPPERS, () => {
+        load(W.I32Load, ZUPPERS);
+        i32(~which);
+        op(W.I32And);
+      });
     } else if (!integral(i)) perform();
   }
 
@@ -4448,6 +5446,7 @@ export function generate(
 
   /** All but the last instruction's going somewhere: what that comes down to is `finish`'s. */
   function body(b: Block): void {
+    there = 0;
     b.insns.forEach(({ i, pc: at }, n) => {
       c.release();
       insn = i;

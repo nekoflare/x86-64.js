@@ -15,6 +15,7 @@ import {
   ZF,
 } from "./insn.js";
 import type { Insn } from "./insn.js";
+import { Mask } from "./evex.js";
 
 export type Block = {
   start: number;
@@ -111,6 +112,10 @@ export function writes(i: Insn): number {
     case Op.Bextr:
     case Op.Bzhi:
       return STATUS;
+    case Op.Evex:
+      return i.evex!.form.name === "compareFlags" ? STATUS : 0;
+    case Op.Mask:
+      return i.aux === Mask.OrTest || i.aux === Mask.Test ? STATUS : 0;
     case Op.Inc:
     case Op.Dec:
       return STATUS & ~CF;
@@ -184,3 +189,30 @@ export const stops = (i: Insn): boolean =>
 /** Whether where it goes is only known when it does. */
 export const goesOut = (i: Insn): boolean =>
   i.op === Op.Ret || i.op === Op.JmpInd || i.op === Op.CallInd;
+/** Which vector registers something of VEX's writes, a bit each: all that's above what it writes is 0. */
+export function vexWrites(i: Insn): number {
+  if (i.vex === 0) return 0;
+  switch (i.op) {
+    case Op.VSse:
+    case Op.VWhole:
+    case Op.VFma:
+    case Op.VMov:
+    case Op.VExtract:
+    case Op.VHalf:
+    case Op.VMaskLoad:
+    case Op.XLoad:
+    case Op.XMerge:
+    case Op.XFromInt:
+    case Op.XLoadHalf:
+    case Op.XFromG:
+    case Op.Pinsrw:
+    case Op.XInsert:
+      return i.d < 16 ? 1 << i.d : 0;
+    case Op.VGather:
+      return (1 << i.d) | (1 << i.v);
+    case Op.XStrings:
+      // (Those that make a mask have it in xmm0.)
+      return i.aux & 1 ? 0 : 1;
+  }
+  return 0;
+}

@@ -46,6 +46,14 @@ export const FRESH = 57;
 /** How often pages may have gone elsewhere: what's kept of where one is holds for that only. */
 export const ERA = 58;
 /**
+ * Which of zmm0-zmm15 may have anything above their 32 lower bytes: a bit each.
+ * Whose isn't set, what's there in the state doesn't count: it's 0. So SSE's
+ * instructions have nothing to do with it, and AVX's only make the bit 0.
+ */
+export const ZUPPERS = 59;
+/** Something may have set those: until then nobody need look after them. */
+export const WIDE = 60;
+/**
  * The vector registers, four words each: xmm0-xmm15 (the lower halves of
  * ymm0-ymm15), two more for operands on their way, and from UPPER_HALF on
  * the same again for the upper halves. So what does something with a lane is
@@ -55,7 +63,16 @@ export const XMM = 64;
 export const TEMP = 16;
 export const TEMP2 = 17;
 export const UPPER_HALF = 32;
-export const WORDS = XMM + 4 * 64;
+/**
+ * AVX-512's, by the same numbers: the upper 32 bytes of zmm0-zmm15, two each;
+ * zmm16-zmm31, four each; and 16 for operands on their way (see evex.ts).
+ */
+export const ZHI = 64;
+export const Z16 = 96;
+export const ZTEMP = 160;
+/** Its masks, k0-k7: two words each. */
+export const KREG = XMM + 4 * 176;
+export const WORDS = KREG + 16;
 
 /** Kinds of FLAG_KIND: those, with the operands' size (0-3: 1-8 bytes) above them. */
 export const enum Kind {

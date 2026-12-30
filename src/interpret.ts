@@ -40,6 +40,7 @@ import {
   GS_BASE,
   IDLE_FLAGS,
   KIND_SIZE,
+  KREG,
   Kind,
   MXCSR,
   PC,
@@ -55,7 +56,11 @@ import {
   TEMP2,
   UPPERS,
   UPPER_HALF,
+  WIDE,
   XMM,
+  Z16,
+  ZHI,
+  ZUPPERS,
 } from "./state.js";
 import {
   rounded,
@@ -65,12 +70,22 @@ import {
   upperProduct,
 } from "./sse.js";
 import type { createSse } from "./sse.js";
+import { vexWrites } from "./blocks.js";
+import { createEvex } from "./evex.js";
 import { Sse, Whole } from "./sseops.js";
 import type { X87 } from "./x87.js";
 
 /** What there is of XCR0's: the x87's state, SSE's, AVX's; and how much memory XSAVE takes for it. */
 const FEATURES = 7;
 export const XSAVE_SIZE = 832;
+/** With AVX-512's: its masks, the upper halves of zmm0-zmm15, and zmm16-zmm31; and where each of those is, and how long. */
+const WIDE_FEATURES = 0xe7;
+export const WIDE_SIZE = 2688;
+const WIDER = [
+  [5, 1088, 64],
+  [6, 1152, 512],
+  [7, 1664, 1024],
+];
 
 /** 0-3 for sizes 1-8. */
 const sizeOf = (size: number): number =>
@@ -81,6 +96,10 @@ export type Identity = {
   /** CPUID's twelve letters, and its name. */
   vendor: string;
   name: string;
+  /** Whether they're told of AVX-512. */
+  avx512: boolean;
+  /** The upper half of a zmm register is about to be written, for the first time. */
+  widened(): void;
   /** The time stamp counter. */
   cycles(): number;
   /** The selectors that `iretq` may go to: those there are. */
@@ -113,6 +132,7 @@ export function createInterpreter(
   const { read8, read16, read32, read64, read128, upper } = M;
   const { write8, write16, write32, write64, write128, writable, U8 } = M;
   const { F, D } = sse;
+  const features = identity.avx512 ? WIDE_FEATURES : FEATURES;
 
   /** The upper half of whatever was worked out last. */
   let H = 0;
@@ -855,6 +875,21 @@ export function createInterpreter(
     }
   }
 
+  // ---------------------------------------------------- AVX-512
+
+  const E = createEvex(S, M, sse, {
+    address,
+    high: () => EH,
+    exception,
+    setFlags,
+    writable,
+    widened,
+  });
+  function widened(): void {
+    S[WIDE] = 1;
+    identity.widened();
+  }
+
   // ---------------------------------------------------- the CPU itself
 
   const letters = (s: string, at: number): number => {
@@ -900,12 +935,18 @@ export function createInterpreter(
     } else if (leaf === 7 && S[2 * RCX] === 0) {
       // BMI1, AVX2, BMI2; ERMS: rep movsb and stosb are the fastest there is.
       r[1] = bits(3, 5, 8, 9);
+      // F, DQ, CD, BW, VL.
+      if (identity.avx512) r[1] |= bits(16, 17, 28, 30, 31);
     } else if (leaf === 13) {
       // XSAVE's: what there is and how much it takes, XSAVEC, where AVX's is.
       const sub = S[2 * RCX];
-      if (sub === 0) [r[0], r[1], r[2]] = [FEATURES, XSAVE_SIZE, XSAVE_SIZE];
-      else if (sub === 1) [r[0], r[1]] = [2, XSAVE_SIZE];
+      const size = identity.avx512 ? WIDE_SIZE : XSAVE_SIZE;
+      if (sub === 0) [r[0], r[1], r[2]] = [features, size, size];
+      else if (sub === 1) [r[0], r[1]] = [2, compactSize(features)];
       else if (sub === 2) [r[0], r[1]] = [256, 576];
+      else if (identity.avx512)
+        for (const [n, at, length] of WIDER)
+          if (sub === n) [r[0], r[1]] = [length, at];
     } else if (leaf === 0x80000001) {
       // LAHF and SAHF, LZCNT; SYSCALL, NX, long mode.
       r[2] = bits(0, 5);
@@ -1499,7 +1540,15 @@ export function createInterpreter(
     S.byteOffset + 4 * (XMM + 4 * UPPER_HALF),
     256,
   );
-  /** The FPU's and SSE's state, as FXSAVE64 has it: 512 bytes; or as XSAVE does, with AVX's: 832. */
+  const stateBytes = new Uint8Array(S.buffer, S.byteOffset, 4 * S.length);
+  const at = (slot: number): number => 4 * (XMM + 4 * slot);
+  /** AVX-512's, where XSAVE has them: masks, upper halves, the other registers. */
+  const parts = [
+    [KREG * 4, 1088, 64],
+    [at(ZHI), 1152, 512],
+    [at(Z16), 1664, 1024],
+  ];
+  /** The FPU's and SSE's state, as FXSAVE64 has it: 512 bytes; or as XSAVE does, with AVX's: 832; or with AVX-512's: 2688. */
   function save(area: Uint8Array): void {
     x87.save(area);
     const v = new DataView(area.buffer, area.byteOffset);
@@ -1509,6 +1558,11 @@ export function createInterpreter(
     if (area.length < XSAVE_SIZE) return;
     area.set(ymmBytes, 576);
     area[512] = FEATURES;
+    if (area.length < WIDE_SIZE) return;
+    for (let r = 0; r < 16; r++) E.uppers(r);
+    for (const [from, to, n] of parts)
+      area.set(stateBytes.subarray(from, from + n), to);
+    area[512] = WIDE_FEATURES;
   }
   function restore(area: Uint8Array): void {
     x87.restore(area);
@@ -1518,6 +1572,11 @@ export function createInterpreter(
     S[UPPERS] = 0xffff;
     if (area.length >= XSAVE_SIZE) ymmBytes.set(area.subarray(576, 832));
     else ymmBytes.fill(0);
+    if (area.length < WIDE_SIZE) return;
+    for (const [to, from, n] of parts)
+      stateBytes.set(area.subarray(from, from + n), to);
+    S[ZUPPERS] = 0xffff;
+    if (S[WIDE] === 0) widened();
   }
 
   // ---------------------------------------------------- SSE
@@ -1979,6 +2038,7 @@ export function createInterpreter(
   /** The upper halves are 0, if they aren't. */
   function zeroUppers(): void {
     const which = S[UPPERS];
+    S[ZUPPERS] = 0;
     S[UPPERS] = 0;
     for (let r = 0; r < 16; r++) if ((which >> r) & 1) clear(r);
   }
@@ -2511,6 +2571,17 @@ export function createInterpreter(
    * 16 bytes becomes 0.
    */
   function handler(i: Insn): (i: Insn) => void {
+    if (i.evex !== null) return E.handler(i, i.evex);
+    if (i.op === Op.Mask) return E.masks(i);
+    const vectors = vexWrites(i);
+    if (vectors === 0) return narrow(i);
+    const f = narrow(i);
+    return (i) => {
+      f(i);
+      S[ZUPPERS] &= ~vectors;
+    };
+  }
+  function narrow(i: Insn): (i: Insn) => void {
     const plain = run[i.op];
     if (i.vex === 0) {
       const f = common(i);
@@ -2767,18 +2838,41 @@ export function createInterpreter(
   run[Op.Xgetbv] = () => {
     // (0: what there is, 1: which of that isn't as it begins; all may not be.)
     if (S[2 * RCX] >>> 0 > 1) exception(13);
-    setReg(RAX, 4, FEATURES, 0);
+    setReg(RAX, 4, features, 0);
     setReg(RDX, 4, 0, 0);
   };
+  /** Where parts of the state after AVX's are: always the same, or, compacted, after each other. */
+  function wider(which: number, compact: boolean): number[][] {
+    const found = [];
+    let to = which & 4 ? 832 : 576;
+    for (const [n, at, length] of WIDER) {
+      if (!((which >> n) & 1)) continue;
+      found.push([1 << n, at, compact ? to : at, length]);
+      to += length;
+    }
+    return found;
+  }
+  function compactSize(which: number): number {
+    return wider(which, true).reduce(
+      (_, [, , to, length]) => to + length,
+      which & 4 ? 832 : 576,
+    );
+  }
   run[Op.Xsave] = (i) => {
     const lo = address(i);
     const hi = EH;
     if (lo & 63) exception(13);
-    const which = S[2 * RAX] & FEATURES;
+    const which = S[2 * RAX] & features;
     writable(lo, hi, 576);
     if (which & 4) writable((lo + 576) | 0, after(lo, 576, hi), 256);
-    const area = new Uint8Array(XSAVE_SIZE);
+    const more = wider(which, i.aux !== 0);
+    for (const [, , to, length] of more)
+      writable((lo + to) | 0, after(lo, to, hi), length);
+    const area = new Uint8Array(identity.avx512 ? WIDE_SIZE : XSAVE_SIZE);
     save(area);
+    for (const [, from, to, length] of more)
+      for (let k = 0; k < length; k++)
+        write8((lo + to + k) | 0, after(lo, to + k, hi), area[from + k]);
     // (What isn't asked for stays; MXCSR is SSE's or AVX's. Compacted, it's
     // all where it is otherwise, as AVX's is the first.)
     const put = (from: number, to: number): void => {
@@ -2803,10 +2897,22 @@ export function createInterpreter(
     const lo = address(i);
     const hi = EH;
     if (lo & 63) exception(13);
-    const which = S[2 * RAX] & FEATURES;
-    const area = new Uint8Array(XSAVE_SIZE);
+    const which = S[2 * RAX] & features;
+    const area = new Uint8Array(identity.avx512 ? WIDE_SIZE : XSAVE_SIZE);
     save(area);
     const have = read8((lo + 512) | 0, after(lo, 512, hi));
+    // (Which it was saved with says where they are, if that was compactly.)
+    const layout = read64((lo + 520) | 0, after(lo, 520, hi));
+    const compact = upper[0] < 0;
+    for (const [bit, to, from, length] of wider(
+      compact ? layout & features : features,
+      compact,
+    )) {
+      if (!(which & bit)) continue;
+      for (let k = 0; k < length; k++)
+        area[to + k] =
+          have & bit ? read8((lo + from + k) | 0, after(lo, from + k, hi)) : 0;
+    }
     const take = (from: number, to: number, bit: number): void => {
       if (!(which & bit)) return;
       for (let k = from; k < to; k++)

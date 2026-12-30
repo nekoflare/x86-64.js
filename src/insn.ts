@@ -1,4 +1,5 @@
 // What an instruction is once it's decoded: what it does, how wide, and to what.
+import type { Evex } from "./evex.js";
 
 /** What it does. Those with a second name in `aux` say so. */
 export const enum Op {
@@ -147,6 +148,12 @@ export const enum Op {
   /** The upper halves are 0; `aux`: all is. */
   VZero,
 
+  // AVX-512's: see evex.ts.
+  /** Whatever `evex` says. */
+  Evex,
+  /** Of mask registers: `aux` is which (Mask), of `size` bytes of them. */
+  Mask,
+
   // Later integer ones.
   Popcnt,
   Tzcnt,
@@ -261,6 +268,8 @@ export type Insn = {
   strays: number;
   /** Where a jump or a call through a register or memory went, as seen from itself. */
   targets: number[] | null;
+  /** What EVEX says of it, if it's one of those (registers are 0-31 then). */
+  evex: Evex | null;
   /** What a shuffle's second operand was, a word each, as long as that's always the same; empty if it isn't. */
   mask: number[] | null;
 };
