@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- AVX-512 (F, VL, BW, DQ, CD), so programs for x86-64-v4 run. `avx512: true`
+  has CPUID say so, too. `saveFp` and `restoreFp` take 2688 bytes with it.
+
 ## 0.3.1
 
 - Faster with `backend: "webassembly"`: small loops that go on through memory
