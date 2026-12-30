@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0
+
+- AMX: tiles, and products of bytes, brain floats, halves, complex halves and
+  eighths of floats (AMX-TILE, INT8, BF16, FP16, COMPLEX, FP8, MOVRS).
+  `amx: true` has CPUID say so, too. AMX-AVX512's, which give a vector register
+  a row, are there, but CPUID doesn't say so. `saveFp` and `restoreFp` take
+  11008 bytes with it. Products are by vectors with `backend: "webassembly"`.
+- APX: r16 to r31, instructions with a destination of their own or without
+  flags, `ccmp`, `ctest`, `cfcmov`, `push2`, `pop2` and `jmpabs`. `apx: true`
+  has CPUID say so, too. `extended` has the registers; `saveFp` and
+  `restoreFp` do if they're given 1088 bytes or more.
+
 ## 0.4.0
 
 - AVX-512 (F, VL, BW, DQ, CD), so programs for x86-64-v4 run. `avx512: true`
